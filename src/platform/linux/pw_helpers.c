@@ -505,9 +505,81 @@ pw_device_monitor_set_on_appeared(struct pw_device_monitor *m,
 struct pw_virtual_sink {
     struct pw_thread_loop *thread_loop;
     struct pw_context     *context;
-    struct pw_core        *core;
     struct pw_impl_module *module;
+    struct spa_hook        module_listener;
+
+    /* What the module was loaded with, kept to load it again. */
+    char node_name[256];
+    char args[1024];
+
+    /* Loads the module again after PipeWire goes away. The module makes its
+       own connection, and on losing it the module unloads itself -- so a
+       logout, which stops the user's PipeWire while capsper's service carries
+       on, took the sink out of the output picker until capsper restarted. */
+    struct spa_source *reload_timer;
+    /* Set once a reload has failed, so the wait for PipeWire to come back
+       says so once rather than every two seconds. */
+    int reload_failing;
 };
+
+static void virtual_sink_schedule_reload(struct pw_virtual_sink *s, int seconds);
+
+static void
+on_sink_module_destroy(void *data)
+{
+    struct pw_virtual_sink *s = data;
+    spa_hook_remove(&s->module_listener);
+    s->module = NULL;
+    fprintf(stderr, "[sink] Lost the connection to PipeWire; putting '%s' back\n",
+            s->node_name);
+    /* Not at once: the server that went away is very likely still on its
+       way down, and the next one on its way up. */
+    virtual_sink_schedule_reload(s, 2);
+}
+
+static const struct pw_impl_module_events sink_module_events = {
+    PW_VERSION_IMPL_MODULE_EVENTS,
+    .destroy = on_sink_module_destroy,
+};
+
+/* Load the module and follow it. Caller holds the loop. */
+static int
+virtual_sink_load(struct pw_virtual_sink *s)
+{
+    s->module = pw_context_load_module(s->context,
+                                       "libpipewire-module-loopback", s->args, NULL);
+    if (!s->module) return -1;
+    spa_zero(s->module_listener);
+    pw_impl_module_add_listener(s->module, &s->module_listener, &sink_module_events, s);
+    return 0;
+}
+
+static void
+on_sink_reload(void *data, uint64_t expirations)
+{
+    struct pw_virtual_sink *s = data;
+    (void)expirations;
+    if (s->module) return;
+
+    if (virtual_sink_load(s) == 0) {
+        fprintf(stderr, "[sink] Virtual sink '%s' ready again\n", s->node_name);
+        s->reload_failing = 0;
+    } else {
+        if (!s->reload_failing)
+            fprintf(stderr, "[sink] PipeWire is not back yet; trying every 2s\n");
+        s->reload_failing = 1;
+        virtual_sink_schedule_reload(s, 2);
+    }
+}
+
+/* Caller holds the loop, or is the loop. */
+static void
+virtual_sink_schedule_reload(struct pw_virtual_sink *s, int seconds)
+{
+    struct timespec value = { .tv_sec = seconds, .tv_nsec = seconds ? 0 : 1 };
+    pw_loop_update_timer(pw_thread_loop_get_loop(s->thread_loop),
+                         s->reload_timer, &value, NULL, false);
+}
 
 struct pw_virtual_sink *
 pw_virtual_sink_create(const char *node_name, const char *description,
@@ -522,6 +594,7 @@ pw_virtual_sink_create(const char *node_name, const char *description,
 
     struct pw_virtual_sink *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
+    snprintf(s->node_name, sizeof(s->node_name), "%s", node_name);
 
     const char *desc = description ? description : node_name;
 
@@ -541,8 +614,7 @@ pw_virtual_sink_create(const char *node_name, const char *description,
        while patchbay-style tools prefer the nick. Setting one and not the
        other means the sink is labelled properly in some pickers and shows its
        bare node name in the rest. */
-    char args[1024];
-    snprintf(args, sizeof(args),
+    snprintf(s->args, sizeof(s->args),
              "{ "
              "capture.props = { "
                  "media.class = Audio/Sink "
@@ -573,42 +645,44 @@ pw_virtual_sink_create(const char *node_name, const char *description,
         free(s); return NULL;
     }
 
+    s->reload_timer = pw_loop_add_timer(pw_thread_loop_get_loop(s->thread_loop),
+                                        on_sink_reload, s);
+    if (!s->reload_timer) goto fail_context;
+
     pw_thread_loop_lock(s->thread_loop);
 
-    if (pw_thread_loop_start(s->thread_loop) < 0) {
-        pw_thread_loop_unlock(s->thread_loop);
-        pw_context_destroy(s->context);
-        pw_thread_loop_destroy(s->thread_loop);
-        free(s); return NULL;
-    }
-
-    s->core = pw_context_connect(s->context, NULL, 0);
-    if (!s->core) {
-        pw_thread_loop_unlock(s->thread_loop);
-        pw_thread_loop_stop(s->thread_loop);
-        pw_context_destroy(s->context);
-        pw_thread_loop_destroy(s->thread_loop);
-        free(s); return NULL;
-    }
+    if (pw_thread_loop_start(s->thread_loop) < 0) goto fail_locked;
 
     /* The module creates its nodes on this loop, which is why the load
-       happens under the lock rather than before the loop is running. */
-    s->module = pw_context_load_module(s->context,
-                                       "libpipewire-module-loopback", args, NULL);
-    if (!s->module) {
+       happens under the lock rather than before the loop is running. It
+       connects to PipeWire on its own: the context has no core of ours for
+       it to share. */
+    if (virtual_sink_load(s) < 0) {
         fprintf(stderr, "[sink] Failed to load libpipewire-module-loopback\n");
-        pw_core_disconnect(s->core);
-        pw_thread_loop_unlock(s->thread_loop);
-        pw_thread_loop_stop(s->thread_loop);
-        pw_context_destroy(s->context);
-        pw_thread_loop_destroy(s->thread_loop);
-        free(s); return NULL;
+        goto fail_started;
     }
 
     pw_thread_loop_unlock(s->thread_loop);
 
     fprintf(stderr, "[sink] Virtual sink '%s' ready\n", node_name);
     return s;
+
+fail_started:
+    pw_thread_loop_unlock(s->thread_loop);
+    pw_thread_loop_stop(s->thread_loop);
+    goto fail_timer;
+
+fail_locked:
+    pw_thread_loop_unlock(s->thread_loop);
+
+fail_timer:
+    pw_loop_destroy_source(pw_thread_loop_get_loop(s->thread_loop), s->reload_timer);
+
+fail_context:
+    pw_context_destroy(s->context);
+    pw_thread_loop_destroy(s->thread_loop);
+    free(s);
+    return NULL;
 }
 
 void
@@ -617,13 +691,18 @@ pw_virtual_sink_destroy(struct pw_virtual_sink *s)
     if (!s) return;
 
     pw_thread_loop_lock(s->thread_loop);
-    /* Destroying the context unloads the module with it, which is what
-       removes the sink from the graph. */
-    if (s->core)
-        pw_core_disconnect(s->core);
+    /* Unloading the module is what removes the sink from the graph. The
+       listener goes first, or the unload would read as PipeWire going away
+       and arm a reload. */
+    if (s->module) {
+        spa_hook_remove(&s->module_listener);
+        pw_impl_module_destroy(s->module);
+        s->module = NULL;
+    }
     pw_thread_loop_unlock(s->thread_loop);
 
     pw_thread_loop_stop(s->thread_loop);
+    pw_loop_destroy_source(pw_thread_loop_get_loop(s->thread_loop), s->reload_timer);
     pw_context_destroy(s->context);
     pw_thread_loop_destroy(s->thread_loop);
     free(s);
@@ -1033,6 +1112,13 @@ struct pw_sink_watch {
     struct pw_core        *core;
     struct pw_registry    *registry;
     struct spa_hook        registry_listener;
+    struct spa_hook        core_listener;
+
+    /* Rebuilds the connection after PipeWire goes away. A watch left on a
+       dead connection counts no streams for ever, so after a logout no call
+       would open a session even once the sink was back. */
+    struct spa_source *reconnect_timer;
+    int                reconnect_failing;
 
     char     sink_name[256];
     uint32_t sink_id;   /* 0 until the sink shows up in the registry */
@@ -1300,6 +1386,125 @@ on_sink_watch_global_remove(void *data, uint32_t id)
         sink_watch_recount(w);
 }
 
+static void sink_watch_schedule_reconnect(struct pw_sink_watch *w, int seconds);
+
+static void
+on_sink_watch_core_error(void *data, uint32_t id, int seq, int res, const char *message)
+{
+    struct pw_sink_watch *w = data;
+    (void)seq;
+    /* An error on the core is the connection itself: nothing more will
+       arrive on it. Errors on other objects are a stream or a client going
+       away between being announced and being bound, which is ordinary. */
+    if (id != PW_ID_CORE) return;
+    fprintf(stderr, "[sinkwatch] Lost the connection to PipeWire: %s (%s); reconnecting\n",
+            message ? message : "", spa_strerror(res));
+    sink_watch_schedule_reconnect(w, 2);
+}
+
+/* Open a connection and start following the graph. Caller holds the loop.
+   On failure nothing is left half-built. */
+static int
+sink_watch_connect(struct pw_sink_watch *w)
+{
+    w->core = pw_context_connect(w->context, NULL, 0);
+    if (!w->core) return -1;
+
+    w->registry = pw_core_get_registry(w->core, PW_VERSION_REGISTRY, 0);
+    if (!w->registry) {
+        pw_core_disconnect(w->core);
+        w->core = NULL;
+        return -1;
+    }
+
+    static const struct pw_core_events core_events = {
+        PW_VERSION_CORE_EVENTS,
+        .error = on_sink_watch_core_error,
+    };
+    spa_zero(w->core_listener);
+    pw_core_add_listener(w->core, &w->core_listener, &core_events, w);
+
+    static const struct pw_registry_events reg_events = {
+        PW_VERSION_REGISTRY_EVENTS,
+        .global = on_sink_watch_global,
+        .global_remove = on_sink_watch_global_remove,
+    };
+    spa_zero(w->registry_listener);
+    pw_registry_add_listener(w->registry, &w->registry_listener, &reg_events, w);
+    return 0;
+}
+
+/* Let go of the connection and everything learnt through it, which the next
+   one announces again. Caller holds the loop. */
+static void
+sink_watch_disconnect(struct pw_sink_watch *w)
+{
+    if (!w->core) return;
+
+    for (uint32_t i = 0; i < SINK_WATCH_MAX; i++) {
+        if (w->streams[i].used) {
+            spa_hook_remove(&w->streams[i].listener);
+            pw_proxy_destroy(w->streams[i].proxy);
+            watched_stream_free_props(&w->streams[i]);
+            w->streams[i].used = 0;
+            w->streams[i].proxy = NULL;
+        }
+        if (w->devices[i].used) {
+            spa_hook_remove(&w->devices[i].listener);
+            pw_proxy_destroy(w->devices[i].proxy);
+            watched_stream_free_props(&w->devices[i]);
+            w->devices[i].used = 0;
+            w->devices[i].proxy = NULL;
+        }
+        if (w->clients[i].used) {
+            spa_hook_remove(&w->clients[i].listener);
+            pw_proxy_destroy(w->clients[i].proxy);
+            watched_client_free_props(&w->clients[i]);
+            w->clients[i].used = 0;
+            w->clients[i].proxy = NULL;
+        }
+        w->links[i].used = 0;
+    }
+    w->sink_id = 0;
+    sink_watch_recount(w);
+
+    spa_hook_remove(&w->registry_listener);
+    pw_proxy_destroy((struct pw_proxy *)w->registry);
+    w->registry = NULL;
+    spa_hook_remove(&w->core_listener);
+    pw_core_disconnect(w->core);
+    w->core = NULL;
+}
+
+static void
+on_sink_watch_reconnect(void *data, uint64_t expirations)
+{
+    struct pw_sink_watch *w = data;
+    (void)expirations;
+    sink_watch_disconnect(w);
+    if (sink_watch_connect(w) == 0) {
+        fprintf(stderr, "[sinkwatch] Reconnected to PipeWire\n");
+        w->reconnect_failing = 0;
+    } else {
+        if (!w->reconnect_failing)
+            fprintf(stderr, "[sinkwatch] PipeWire is not back yet; trying every 2s\n");
+        w->reconnect_failing = 1;
+        sink_watch_schedule_reconnect(w, 2);
+    }
+}
+
+/* Rebuild the connection from the loop's own thread, after `seconds`. Not
+   done in place: the core's error arrives inside the core's own callback,
+   where it cannot be torn down. Caller holds the loop, or is the loop. */
+static void
+sink_watch_schedule_reconnect(struct pw_sink_watch *w, int seconds)
+{
+    /* A zero timespec disarms a timer, so "now" is one nanosecond. */
+    struct timespec value = { .tv_sec = seconds, .tv_nsec = seconds ? 0 : 1 };
+    pw_loop_update_timer(pw_thread_loop_get_loop(w->thread_loop),
+                         w->reconnect_timer, &value, NULL, false);
+}
+
 struct pw_sink_watch *
 pw_sink_watch_create(const char *sink_name)
 {
@@ -1321,44 +1526,34 @@ pw_sink_watch_create(const char *sink_name)
         free(w); return NULL;
     }
 
+    w->reconnect_timer = pw_loop_add_timer(pw_thread_loop_get_loop(w->thread_loop),
+                                           on_sink_watch_reconnect, w);
+    if (!w->reconnect_timer) goto fail_context;
+
     pw_thread_loop_lock(w->thread_loop);
 
-    if (pw_thread_loop_start(w->thread_loop) < 0) {
-        pw_thread_loop_unlock(w->thread_loop);
-        pw_context_destroy(w->context);
-        pw_thread_loop_destroy(w->thread_loop);
-        free(w); return NULL;
-    }
-
-    w->core = pw_context_connect(w->context, NULL, 0);
-    if (!w->core) {
-        pw_thread_loop_unlock(w->thread_loop);
-        pw_thread_loop_stop(w->thread_loop);
-        pw_context_destroy(w->context);
-        pw_thread_loop_destroy(w->thread_loop);
-        free(w); return NULL;
-    }
-
-    w->registry = pw_core_get_registry(w->core, PW_VERSION_REGISTRY, 0);
-    if (!w->registry) {
-        pw_core_disconnect(w->core);
-        pw_thread_loop_unlock(w->thread_loop);
-        pw_thread_loop_stop(w->thread_loop);
-        pw_context_destroy(w->context);
-        pw_thread_loop_destroy(w->thread_loop);
-        free(w); return NULL;
-    }
-
-    static const struct pw_registry_events reg_events = {
-        PW_VERSION_REGISTRY_EVENTS,
-        .global = on_sink_watch_global,
-        .global_remove = on_sink_watch_global_remove,
-    };
-    spa_zero(w->registry_listener);
-    pw_registry_add_listener(w->registry, &w->registry_listener, &reg_events, w);
+    if (pw_thread_loop_start(w->thread_loop) < 0) goto fail_locked;
+    if (sink_watch_connect(w) < 0) goto fail_started;
 
     pw_thread_loop_unlock(w->thread_loop);
     return w;
+
+fail_started:
+    pw_thread_loop_unlock(w->thread_loop);
+    pw_thread_loop_stop(w->thread_loop);
+    goto fail_timer;
+
+fail_locked:
+    pw_thread_loop_unlock(w->thread_loop);
+
+fail_timer:
+    pw_loop_destroy_source(pw_thread_loop_get_loop(w->thread_loop), w->reconnect_timer);
+
+fail_context:
+    pw_context_destroy(w->context);
+    pw_thread_loop_destroy(w->thread_loop);
+    free(w);
+    return NULL;
 }
 
 void
@@ -1367,30 +1562,11 @@ pw_sink_watch_destroy(struct pw_sink_watch *w)
     if (!w) return;
 
     pw_thread_loop_lock(w->thread_loop);
-    for (uint32_t i = 0; i < SINK_WATCH_MAX; i++) {
-        if (w->streams[i].used) {
-            spa_hook_remove(&w->streams[i].listener);
-            pw_proxy_destroy(w->streams[i].proxy);
-            watched_stream_free_props(&w->streams[i]);
-            w->streams[i].used = 0;
-        }
-        if (w->devices[i].used) {
-            spa_hook_remove(&w->devices[i].listener);
-            pw_proxy_destroy(w->devices[i].proxy);
-            watched_stream_free_props(&w->devices[i]);
-            w->devices[i].used = 0;
-        }
-        if (w->clients[i].used) {
-            spa_hook_remove(&w->clients[i].listener);
-            pw_proxy_destroy(w->clients[i].proxy);
-            watched_client_free_props(&w->clients[i]);
-            w->clients[i].used = 0;
-        }
-    }
-    pw_core_disconnect(w->core);
+    sink_watch_disconnect(w);
     pw_thread_loop_unlock(w->thread_loop);
 
     pw_thread_loop_stop(w->thread_loop);
+    pw_loop_destroy_source(pw_thread_loop_get_loop(w->thread_loop), w->reconnect_timer);
     pw_context_destroy(w->context);
     pw_thread_loop_destroy(w->thread_loop);
     free(w);
