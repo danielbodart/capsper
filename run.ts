@@ -76,7 +76,11 @@ async function ensureDepsLinux() {
         process.exit(1);
     }
 
+    // Update first: a CI image's package lists are as old as the image, and
+    // can name versions the mirror no longer serves. Installing from them
+    // failed every Linux job with 404s on PipeWire 1.6.2-1ubuntu1.2.
     console.log(`Installing missing packages: ${missing.join(", ")}`);
+    await $`sudo apt update`;
     await $`sudo apt install -y ${missing}`;
 }
 
