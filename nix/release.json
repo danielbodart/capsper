@@ -1,0 +1,9 @@
+{
+  "version": "0.431.307",
+  "assets": {
+    "x86_64-linux": {
+      "url": "https://github.com/danielbodart/capsper/releases/download/v0.431.307/capsper-linux-x86_64.tar.gz",
+      "hash": "sha256-6W2dSDt680jzQ0h7SzEHNcuK7BaT57ui+3pDas4DlpY="
+    }
+  }
+}
