@@ -291,6 +291,13 @@ pub const LocalPttEventSource = struct {
     buffered: usize = 0,
     offset: usize = 0,
     saw_eof: bool = false,
+    /// A release byte has been read but not yet returned: queued audio and
+    /// the partial tail are yielded first, so the last word is transcribed
+    /// instead of prefixing the next utterance.
+    pending_release: bool = false,
+    /// A press read while draining a release. Returned right after that
+    /// release, so a rapid re-press keeps press-before-its-audio order.
+    pending_press: bool = false,
 
     pub fn init(audio_fd: posix.fd_t, ptt_fd: posix.fd_t, chunk_size: usize, skip_digital_zero: bool) LocalPttEventSource {
         return .{ .audio_fd = audio_fd, .ptt_fd = ptt_fd, .chunk_size = chunk_size, .skip_digital_zero = skip_digital_zero };
@@ -302,10 +309,56 @@ pub const LocalPttEventSource = struct {
 
     const vtable = EventSource.VTable{ .next = nextImpl };
 
+    /// Read one queued PTT byte without blocking, if one is ready.
+    fn readPttNow(self: *LocalPttEventSource) !?Event {
+        var fds = [_]posix.pollfd{.{ .fd = self.ptt_fd, .events = posix.POLL.IN, .revents = 0 }};
+        _ = try posix.poll(&fds, 0);
+        if (fds[0].revents & posix.POLL.IN == 0) return null;
+        var b: [1]u8 = undefined;
+        const n = posix.read(self.ptt_fd, &b) catch 0;
+        if (n != 1) return null;
+        return if (b[0] != 0) Event.press else Event.release;
+    }
+
+    /// Read once from the audio pipe without blocking. True if bytes arrived.
+    fn readAudioNow(self: *LocalPttEventSource) !bool {
+        if (self.buffered >= self.buf.len) return false;
+        var fds = [_]posix.pollfd{.{ .fd = self.audio_fd, .events = posix.POLL.IN, .revents = 0 }};
+        _ = try posix.poll(&fds, 0);
+        if (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP) == 0) return false;
+        const n = posix.read(self.audio_fd, self.buf[self.buffered..]) catch |err| switch (err) {
+            error.WouldBlock => return false,
+            else => return err,
+        };
+        if (n == 0) {
+            self.saw_eof = true;
+            return false;
+        }
+        self.buffered += n;
+        return true;
+    }
+
     fn nextImpl(ptr: *anyopaque) anyerror!Event {
         const self: *LocalPttEventSource = @ptrCast(@alignCast(ptr));
         while (true) {
-            // Yield any buffered full chunk first (skipping all-zero chunks).
+            if (self.pending_press) {
+                self.pending_press = false;
+                return .press;
+            }
+
+            // A press queued behind a buffered chunk must be returned first,
+            // or the driver discards that chunk as not-live. A queued release
+            // is only remembered here: buffered and queued audio, then the
+            // partial tail, are yielded before it below.
+            if (!self.pending_release) {
+                if (try self.readPttNow()) |ev| switch (ev) {
+                    .press => return .press,
+                    .release => self.pending_release = true,
+                    else => unreachable,
+                };
+            }
+
+            // Yield any buffered full chunk (skipping all-zero chunks).
             while (self.buffered - self.offset >= self.chunk_size) {
                 const start = self.offset;
                 self.offset += self.chunk_size;
@@ -320,7 +373,33 @@ pub const LocalPttEventSource = struct {
                 self.buffered = rem;
                 self.offset = 0;
             }
-            if (self.saw_eof) return .eof;
+
+            if (self.pending_release or self.saw_eof) {
+                // Stop draining if a re-press is already queued: audio after
+                // it belongs to the next utterance, not this one.
+                if (self.pending_release and !self.saw_eof) {
+                    if (try self.readPttNow()) |ev| {
+                        if (ev == .press) self.pending_press = true;
+                    }
+                }
+                if (!self.pending_press and !self.saw_eof and try self.readAudioNow()) continue;
+
+                // The partial tail, S16-aligned. Empty or all-zero tails
+                // carry no speech and are dropped with the buffer cleared.
+                if (self.buffered > 0) {
+                    const len = self.buffered - (self.buffered % 2);
+                    const part = self.buf[0..len];
+                    self.buffered = 0;
+                    if (len > 0 and !(self.skip_digital_zero and std.mem.allEqual(u8, part, 0))) {
+                        return .{ .audio = part };
+                    }
+                }
+                if (self.pending_release) {
+                    self.pending_release = false;
+                    return .release;
+                }
+                return .eof;
+            }
 
             var fds = [_]posix.pollfd{
                 .{ .fd = self.ptt_fd, .events = posix.POLL.IN, .revents = 0 },
@@ -328,11 +407,16 @@ pub const LocalPttEventSource = struct {
             };
             _ = try posix.poll(&fds, -1);
 
-            // PTT first — a release must not wait behind buffered audio.
+            // PTT first — a press must precede its audio, and a release is
+            // remembered so the top of the loop can drain before returning it.
             if (fds[0].revents & posix.POLL.IN != 0) {
                 var b: [1]u8 = undefined;
                 const n = posix.read(self.ptt_fd, &b) catch 0;
-                if (n == 1) return if (b[0] != 0) Event.press else Event.release;
+                if (n == 1) {
+                    if (b[0] != 0) return .press;
+                    self.pending_release = true;
+                    continue;
+                }
                 // n == 0: ptt pipe closed — ignore, fall through to audio.
             }
 
@@ -642,6 +726,101 @@ test "LocalPttEventSource: multiplexes PTT and audio over real pipes" {
 
     // audio pipe EOF → .eof
     posix.close(audio[1]);
+    try expectTag(try src.next(), .eof);
+}
+
+test "LocalPttEventSource: press queued behind a buffered chunk comes first" {
+    const audio = try posix.pipe();
+    defer posix.close(audio[0]);
+    defer posix.close(audio[1]);
+    const ptt = try posix.pipe();
+    defer posix.close(ptt[0]);
+    defer posix.close(ptt[1]);
+
+    var impl = LocalPttEventSource.init(audio[0], ptt[0], 320, true);
+    const src = impl.source();
+
+    // A full chunk already buffered (it completed while the driver was busy),
+    // and a press byte queued behind it. The press must win, or the driver
+    // discards this chunk as not-live and the first word is gone.
+    @memset(impl.buf[0..320], 0x22);
+    impl.buffered = 320;
+    _ = try posix.write(ptt[1], &[_]u8{1});
+
+    try expectTag(try src.next(), .press);
+    const a = try src.next();
+    try expectTag(a, .audio);
+    try testing.expectEqual(@as(usize, 320), a.audio.len);
+}
+
+test "LocalPttEventSource: partial tail is yielded before release" {
+    const audio = try posix.pipe();
+    defer posix.close(audio[0]);
+    defer posix.close(audio[1]);
+    const ptt = try posix.pipe();
+    defer posix.close(ptt[0]);
+    defer posix.close(ptt[1]);
+
+    var impl = LocalPttEventSource.init(audio[0], ptt[0], 320, true);
+    const src = impl.source();
+
+    _ = try posix.write(ptt[1], &[_]u8{1});
+    try expectTag(try src.next(), .press);
+
+    // A short tap: less than one chunk, then release. The bytes must still
+    // reach the encoder, and must not prefix the next utterance.
+    const part = [_]u8{0x33} ** 100;
+    _ = try posix.write(audio[1], &part);
+    _ = try posix.write(ptt[1], &[_]u8{0});
+
+    const a = try src.next();
+    try expectTag(a, .audio);
+    try testing.expectEqual(@as(usize, 100), a.audio.len);
+    try expectTag(try src.next(), .release);
+    try testing.expectEqual(@as(usize, 0), impl.buffered - impl.offset);
+}
+
+test "LocalPttEventSource: queued full chunk is yielded before release" {
+    const audio = try posix.pipe();
+    defer posix.close(audio[0]);
+    defer posix.close(audio[1]);
+    const ptt = try posix.pipe();
+    defer posix.close(ptt[0]);
+    defer posix.close(ptt[1]);
+
+    var impl = LocalPttEventSource.init(audio[0], ptt[0], 320, true);
+    const src = impl.source();
+
+    _ = try posix.write(ptt[1], &[_]u8{1});
+    try expectTag(try src.next(), .press);
+
+    const chunk = [_]u8{0x44} ** 320;
+    _ = try posix.write(audio[1], &chunk);
+    _ = try posix.write(ptt[1], &[_]u8{0});
+
+    const a = try src.next();
+    try expectTag(a, .audio);
+    try testing.expectEqual(@as(usize, 320), a.audio.len);
+    try expectTag(try src.next(), .release);
+}
+
+test "LocalPttEventSource: partial tail is yielded before eof" {
+    const audio = try posix.pipe();
+    defer posix.close(audio[0]);
+    const ptt = try posix.pipe();
+    defer posix.close(ptt[0]);
+    defer posix.close(ptt[1]);
+
+    var impl = LocalPttEventSource.init(audio[0], ptt[0], 320, true);
+    const src = impl.source();
+
+    const part = [_]u8{0x55} ** 100;
+    _ = try posix.write(audio[1], &part);
+    posix.close(audio[1]);
+
+    const a = try src.next();
+    try expectTag(a, .audio);
+    try testing.expectEqual(@as(usize, 100), a.audio.len);
     try expectTag(try src.next(), .eof);
 }
 

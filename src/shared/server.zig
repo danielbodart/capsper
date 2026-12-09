@@ -158,7 +158,7 @@ const ChunkedReader = struct {
                         self.total_partial_bytes += len;
                         const start = self.offset;
                         self.offset += len;
-                        return self.buf[start..start + len];
+                        return self.buf[start .. start + len];
                     }
                 }
                 return &.{};
@@ -173,7 +173,7 @@ const ChunkedReader = struct {
         self.total_chunks_bytes += self.chunk_size;
         const start = self.offset;
         self.offset += self.chunk_size;
-        return self.buf[start..start + self.chunk_size];
+        return self.buf[start .. start + self.chunk_size];
     }
 
     fn logSummary(self: *const ChunkedReader) void {
@@ -241,7 +241,6 @@ pub const Server = struct {
     audio_channel: u32,
     want_local: bool,
     type_callback: ?TypeCallback,
-    drop_terms: []const []const u8,
     recorder: ?*Recorder,
 
     /// Named rather than positional: this used to be fourteen arguments in a
@@ -251,7 +250,6 @@ pub const Server = struct {
         audio_channel: u32,
         want_local: bool = false,
         type_callback: ?TypeCallback = null,
-        drop_terms: []const []const u8 = &.{},
         recorder: ?*Recorder = null,
     };
 
@@ -267,7 +265,6 @@ pub const Server = struct {
             .audio_channel = opts.audio_channel,
             .want_local = opts.want_local,
             .type_callback = opts.type_callback,
-            .drop_terms = opts.drop_terms,
             .recorder = opts.recorder,
         };
     }
@@ -580,29 +577,17 @@ pub const Server = struct {
             defer self.allocator.free(result.tokens);
             defer self.allocator.free(result.token_frames);
             if (result.text.len > 0 and !result.was_rewind) {
-                if (!self.isDropTerm(result.text)) {
-                    self.emitDelta(output_fd, total_audio_bytes, result.text, type_cb) catch return error.BrokenPipe;
-                    if (self.cfg.verbose) {
-                        var ts_buf: [32]u8 = undefined;
-                        std.debug.print("    [{s}s] emit: \"{s}\" ({d:.0}ms)\n", .{
-                            formatAudioTime(&ts_buf, total_audio_bytes),
-                            utils.textPreview(result.text),
-                            result.timing.total_ms,
-                        });
-                    }
+                self.emitDelta(output_fd, total_audio_bytes, result.text, type_cb) catch return error.BrokenPipe;
+                if (self.cfg.verbose) {
+                    var ts_buf: [32]u8 = undefined;
+                    std.debug.print("    [{s}s] emit: \"{s}\" ({d:.0}ms)\n", .{
+                        formatAudioTime(&ts_buf, total_audio_bytes),
+                        utils.textPreview(result.text),
+                        result.timing.total_ms,
+                    });
                 }
             }
         }
-    }
-
-    fn isDropTerm(self: *Server, text: []const u8) bool {
-        if (self.drop_terms.len == 0) return false;
-        for (self.drop_terms) |term| {
-            if (std.mem.eql(u8, text, term)) return true;
-            // Also match with leading space (some tokenizers prepend one)
-            if (text.len == term.len + 1 and text[0] == ' ' and std.mem.eql(u8, text[1..], term)) return true;
-        }
-        return false;
     }
 
     /// Write transcription delta to the output fd (or type callback) and log it.

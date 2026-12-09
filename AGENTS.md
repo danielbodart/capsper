@@ -18,15 +18,15 @@ Zig, Bun, shellcheck and cosign come from [mise](https://mise.jdx.dev), at the v
 
 # Run directly (local push-to-talk via CapsLock)
 # Linux:
-./dist/linux/bin/capsper --trigger capslock --audio-target my-mic --audio-channel FL --drop-terms drop-terms.txt
+./dist/linux/bin/capsper --trigger capslock --audio-target my-mic --audio-channel FL
 # macOS:
-./dist/macos/bin/capsper --trigger capslock --drop-terms drop-terms.txt
+./dist/macos/bin/capsper --trigger capslock
 
 # Also enable TCP server for remote transcription
-./dist/linux/bin/capsper --trigger capslock --audio-target my-mic --port 43007 --drop-terms drop-terms.txt
+./dist/linux/bin/capsper --trigger capslock --audio-target my-mic --port 43007
 
 # TCP-only mode (for testing)
-./dist/linux/bin/capsper --port 0 --drop-terms drop-terms.txt
+./dist/linux/bin/capsper --port 0
 
 # First-time setup (builds, configures permissions, installs service)
 ./run.ts setup
@@ -105,7 +105,6 @@ src/
     nemo_mel.zig                     Mel spectrogram (FFT, filterbank)
     nemo_mel_state.zig               Incremental mel state
     tokenizer.zig                    SentencePiece detokenization
-    context_graph.zig                Aho-Corasick drop-term trie
     vad.zig                          Voice activity hysteresis (pure)
     prop_tests.zig                   Property-based tests
 

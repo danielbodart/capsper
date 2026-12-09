@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { wordEditDistance, formatAlignment, normalize } from "./helpers";
+import { wordEditDistance, formatAlignment, normalize, countPrefixErrors, assertTranscript } from "./helpers";
 
 describe("wordEditDistance", () => {
     test("both empty", () => {
@@ -112,6 +112,36 @@ describe("formatAlignment", () => {
     test("mixed operations", () => {
         const r = wordEditDistance(["hello", "world"], ["hello", "car"]);
         expect(formatAlignment(r)).toBe("hello [~world\u2192car~]");
+    });
+});
+
+describe("countPrefixErrors", () => {
+    test("clean prefix", () => {
+        const r = wordEditDistance(["a", "b", "c", "d"], ["a", "b", "c", "x"]);
+        expect(countPrefixErrors(r)).toBe(0);
+    });
+
+    test("lost first word counts even when coverage would pass", () => {
+        const ref = Array.from({ length: 22 }, (_, i) => `w${i}`);
+        const r = wordEditDistance(ref, ref.slice(1));
+        expect(r.matches).toBe(21); // 95.5% coverage
+        expect(countPrefixErrors(r)).toBe(1);
+    });
+
+    test("substitutions in the prefix count, insertions do not consume it", () => {
+        const r = wordEditDistance(["a", "b", "c", "d"], ["x", "extra", "b", "y", "d"]);
+        expect(countPrefixErrors(r)).toBe(2); // a->x, c->y; "extra" is an insertion
+    });
+
+    test("assertTranscript gates on maxPrefixErrors only when set", () => {
+        const ref = Array.from({ length: 22 }, (_, i) => `w${i}`).join(" ");
+        const stream = Array.from({ length: 21 }, (_, i) => `w${i + 1}`).join(" ");
+        const ungated = assertTranscript(stream, ref, { minCoverage: 90, maxWer: 10 }, "prefix-ungated");
+        expect(ungated.prefixErrors).toBe(1);
+        expect(ungated.passed).toBe(true);
+        const gated = assertTranscript(stream, ref, { minCoverage: 90, maxWer: 10, maxPrefixErrors: 0 }, "prefix-gated");
+        expect(gated.prefixErrors).toBe(1);
+        expect(gated.passed).toBe(false);
     });
 });
 

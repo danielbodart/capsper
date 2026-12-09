@@ -66,22 +66,30 @@ pub const NemoMelState = struct {
         self.last_raw_sample = raw_samples[raw_samples.len - 1];
 
         // Compute new frames. Uses the same padding logic as nemo_mel.compute().
-        try self.computeNewFrames();
+        //
+        // Only frames that need no right-reflect padding of future samples:
+        // a frame at padded position `frame_start` needs samples up to
+        // `frame_start + N_FFT - 1` in padded space, and the rightmost real
+        // sample is at padded index `pe.len + PAD - 1`, i.e.
+        // `frame_start <= pe.len - PAD`. The frames past that are finish()'s.
+        if (self.preemph.items.len < PAD) return;
+        try self.computeFramesUpTo(self.preemph.items.len - PAD);
     }
 
-    fn computeNewFrames(self: *NemoMelState) !void {
-        const pe = self.preemph.items;
-        // Padded length = pe.len + 2*PAD (center=True)
-        // Total possible frames = (padded_len - N_FFT) / HOP_LENGTH + 1
-        // But we can't compute frames that depend on right-reflect padding of
-        // future samples. A frame at padded position `frame_start` needs samples
-        // up to `frame_start + N_FFT - 1` in padded space. The rightmost real
-        // sample used is at padded index `pe.len + PAD - 1`. So we can compute
-        // a frame if `frame_start + N_FFT - 1 <= pe.len + PAD - 1`, i.e.
-        // `frame_start <= pe.len + PAD - N_FFT = pe.len - PAD`.
-        if (pe.len < PAD) return; // Not enough samples for even the first frame
+    /// Compute the frames feed() withheld, using right-reflect padding —
+    /// the batch version's total frame count. Call when no more samples
+    /// are coming (flush); without it the last one or two frames never
+    /// exist, which can take a short final word with them.
+    pub fn finish(self: *NemoMelState) !void {
+        const pe_len = self.preemph.items.len;
+        if (pe_len < 2) return;
+        // Batch total: (len + 2*PAD - N_FFT) / HOP + 1 = len / HOP + 1 frames,
+        // so the last frame starts at (len / HOP) * HOP in padded space.
+        try self.computeFramesUpTo((pe_len / HOP_LENGTH) * HOP_LENGTH);
+    }
 
-        const max_frame_start = pe.len - PAD; // pe.len + PAD - N_FFT = pe.len - 256
+    fn computeFramesUpTo(self: *NemoMelState, max_frame_start: usize) !void {
+        const pe = self.preemph.items;
         var frame_start = self.n_frames * HOP_LENGTH;
 
         var fft_in: [N_FFT * 2]f32 = undefined;
@@ -212,12 +220,15 @@ test "incremental mel matches batch mel" {
         if (offset >= n_samples) break;
     }
 
-    // Compare frames — should be bit-identical since we use the same logic
-    const common_frames = @min(state.n_frames, batch.n_frames);
-    try std.testing.expect(common_frames > 0);
+    // Before finish, the frames needing right-reflect are withheld.
+    try std.testing.expect(state.n_frames < batch.n_frames);
+
+    // After finish, every batch frame exists and matches.
+    try state.finish();
+    try std.testing.expectEqual(batch.n_frames, state.n_frames);
 
     var max_diff: f32 = 0;
-    for (0..common_frames) |f| {
+    for (0..batch.n_frames) |f| {
         for (0..N_MELS) |band| {
             const inc_val = state.frames.items[f * N_MELS + band];
             const batch_val = batch.features[band * batch.n_frames + f];
@@ -228,6 +239,10 @@ test "incremental mel matches batch mel" {
 
     // Same algorithm, same data → should be exact match (or very close due to FP)
     try std.testing.expect(max_diff < 1e-6);
+
+    // finish is idempotent: a second call adds nothing.
+    try state.finish();
+    try std.testing.expectEqual(batch.n_frames, state.n_frames);
 }
 
 test "incremental mel — single sample at a time" {

@@ -117,23 +117,6 @@ Disable auto-updates (Linux):
 systemctl --user disable --now capsper-update.timer
 ```
 
-### Drop terms
-
-Unlike Whisper, the Nemotron RNNT model doesn't automatically suppress filler words like "um" and "uh". You can suppress these (and other unwanted phrases) by providing a drop terms file:
-
-```bash
-capsper --trigger capslock --drop-terms ~/my-drop-terms.txt
-```
-
-The file is one phrase per line. If the entire output of a single decode cycle exactly matches a drop term, it's silently suppressed. Write terms in lowercase (the model always outputs lowercase text).
-
-Example `my-drop-terms.txt`:
-```
-uh
-um
-you know
-```
-
 ### Audio setup (Linux)
 
 Run the interactive setup wizard to detect your microphone channel and calibrate gain:
@@ -221,7 +204,6 @@ only what you want to change.
     // --model, -m; null means the copy shipped beside the binary
     .model = null,
     .verbose = false,    // --verbose, -v
-    .drop_terms = null,  // --drop-terms
 
     .audio = .{
         .target = null,          // --audio-target; null follows the default source

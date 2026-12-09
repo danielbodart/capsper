@@ -2,7 +2,6 @@
 /// Loads encoder + decoder ONNX models via onnxruntime C API.
 const std = @import("std");
 const tokenizer = @import("../../shared/tokenizer.zig");
-const ContextGraph = @import("../../shared/context_graph.zig").ContextGraph;
 const ort_c = @import("ort_c.zig");
 const pipeline_mod = @import("pipeline.zig");
 const Pipeline = pipeline_mod.NemotronPipeline;
@@ -13,7 +12,6 @@ pub const BackendState = struct {
     verbose: bool,
     filterbank: []const f32,
     token_map: *tokenizer.TokenMap,
-    context_graph: ?*const ContextGraph,
     ort_api: *const ort_c.OrtApi,
     ort_env: *ort_c.OrtEnv,
     ort_enc_session: *ort_c.OrtSession,
@@ -29,7 +27,6 @@ pub const BackendState = struct {
             .mem_info = self.ort_mem_info,
             .filterbank = self.filterbank,
             .token_map = self.token_map,
-            .context_graph = self.context_graph,
         };
         const p = try alloc.create(Pipeline);
         p.* = try Pipeline.init(alloc, config, self.verbose);
@@ -52,7 +49,6 @@ pub fn load(
     model_path: [:0]const u8,
     filterbank: []const f32,
     token_map: *tokenizer.TokenMap,
-    context_graph: ?*const ContextGraph,
     verbose: bool,
 ) ?*BackendState {
     const state = allocator.create(BackendState) catch {
@@ -126,7 +122,6 @@ pub fn load(
         .verbose = verbose,
         .filterbank = filterbank,
         .token_map = token_map,
-        .context_graph = context_graph,
         .ort_api = api,
         .ort_env = env.?,
         .ort_enc_session = enc.?,

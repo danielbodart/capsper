@@ -10,9 +10,6 @@ const NemoMelState = mel_state_mod.NemoMelState;
 const tokenizer = @import("../../shared/tokenizer.zig");
 const asr_types = @import("../../shared/asr_types.zig");
 const utils = @import("../../shared/utils.zig");
-const context_graph_mod = @import("../../shared/context_graph.zig");
-const ContextGraph = context_graph_mod.ContextGraph;
-const ContextState = context_graph_mod.ContextState;
 
 pub const TranscribeResult = asr_types.TranscribeResult;
 pub const Timing = asr_types.Timing;
@@ -65,7 +62,6 @@ pub const CoreMLConfig = struct {
     models: *CapsperCoreMLModels,
     filterbank: []const f32,
     token_map: *const tokenizer.TokenMap,
-    context_graph: ?*const ContextGraph = null,
 };
 
 pub const CoreMLPipeline = struct {
@@ -92,9 +88,6 @@ pub const CoreMLPipeline = struct {
     emitted_text: std.ArrayListUnmanaged(u8) = .{},
     emit_cursor: usize = 0,
 
-    // Context biasing trie state
-    trie_state: *const ContextState = undefined,
-
     pub fn init(allocator: std.mem.Allocator, config: CoreMLConfig, verbose: bool) !CoreMLPipeline {
         const dec_state_size = PRED_LAYERS * 1 * PRED_HIDDEN;
 
@@ -108,7 +101,7 @@ pub const CoreMLPipeline = struct {
         errdefer allocator.free(dec_state2);
         @memset(dec_state2, 0);
 
-        var pipeline = CoreMLPipeline{
+        const pipeline = CoreMLPipeline{
             .allocator = allocator,
             .config = config,
             .verbose = verbose,
@@ -117,9 +110,6 @@ pub const CoreMLPipeline = struct {
             .dec_state1 = dec_state1,
             .dec_state2 = dec_state2,
         };
-        if (config.context_graph) |cg| {
-            pipeline.trie_state = cg.root;
-        }
         return pipeline;
     }
 
@@ -178,9 +168,6 @@ pub const CoreMLPipeline = struct {
         self.last_token = tokenizer.BLANK_ID;
         self.emitted_text.clearRetainingCapacity();
         self.emit_cursor = 0;
-        if (self.config.context_graph) |cg| {
-            self.trie_state = cg.root;
-        }
     }
 
     // ─── Internal: encoder + decoder ─────────────────────────────────────────
@@ -307,18 +294,6 @@ pub const CoreMLPipeline = struct {
                     break;
                 }
 
-                // Apply context biasing
-                if (self.config.context_graph != null) {
-                    var iter = self.trie_state.next.iterator();
-                    while (iter.next()) |entry| {
-                        const tok_id = entry.key_ptr.*;
-                        const child = entry.value_ptr.*;
-                        if (tok_id >= 0 and tok_id < tokenizer.VOCAB_SIZE) {
-                            logits[@intCast(tok_id)] += child.token_score;
-                        }
-                    }
-                }
-
                 // Argmax
                 var best: i32 = 0;
                 var best_val: f32 = logits[0];
@@ -355,14 +330,6 @@ pub const CoreMLPipeline = struct {
                     @memset(self.dec_state2, 0);
                     self.last_token = tokenizer.BLANK_ID;
                     break;
-                }
-
-                // Advance trie state
-                if (self.config.context_graph) |cg| {
-                    if (!tokenizer.isPunctuation(self.config.token_map, best)) {
-                        const step = cg.forwardOneStep(self.trie_state, best);
-                        self.trie_state = step.next_state;
-                    }
                 }
 
                 // Emit token

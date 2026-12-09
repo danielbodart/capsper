@@ -361,9 +361,6 @@ pub const Config = struct {
     /// Log what the decoder is doing as it does it, which is a great deal of
     /// output and belongs to troubleshooting rather than to running.
     verbose: bool = false,
-    /// A file of filler phrases to suppress, one per line, so "um" and the
-    /// like never reach the window being typed into.
-    drop_terms: ?[:0]const u8 = null,
 
     /// Where the audio comes from and how loud it arrives.
     audio: Audio = .{},
@@ -409,7 +406,6 @@ pub const Config = struct {
     /// a path, and a node is entitled to a leading tilde.
     pub fn expandPaths(self: *Config, arena: Allocator) !void {
         self.model = try expandTilde(arena, self.model);
-        self.drop_terms = try expandTilde(arena, self.drop_terms);
         self.debug_recording.dir = try expandTilde(arena, self.debug_recording.dir);
         self.meeting.dir = (try expandTilde(arena, self.meeting.dir)).?;
     }
@@ -537,7 +533,6 @@ pub const flags = [_]Flag{
     .{ .name = "--transcribe", .path = "transcribe", .root = .cli, .arg = "FILE" },
 
     .{ .name = "--model", .aliases = &.{"-m"}, .path = "model", .arg = "PATH" },
-    .{ .name = "--drop-terms", .path = "drop_terms", .arg = "FILE" },
     .{ .name = "--verbose", .aliases = &.{"-v"}, .path = "verbose" },
 
     .{ .name = "--audio-target", .aliases = &.{"--pw-target"}, .path = "audio.target", .arg = "NODE" },
@@ -746,7 +741,6 @@ fn tagList(comptime T: type) []const u8 {
     }
 }
 
-
 // ─── Loading ─────────────────────────────────────────────────────────────────
 
 /// Parse ZON source into a `Config`. Every field has a default, so a file
@@ -951,21 +945,32 @@ test "flags set every setting they name" {
     var cli = Cli{};
     const err = parseArgs(&cfg, &cli, argv(&.{
         "capsper",
-        "--trigger",         "capslock",
-        "--audio-target",    "my-mic",
-        "--audio-channel",   "FR",
-        "--audio-gain",      "2.0",
+        "--trigger",
+        "capslock",
+        "--audio-target",
+        "my-mic",
+        "--audio-channel",
+        "FR",
+        "--audio-gain",
+        "2.0",
         "--no-auto-gain",
-        "--on-device-lost",  "exit",
-        "--port",            "43007",
-        "--type-delay",      "5000",
-        "--record-dir",      "/tmp/rec",
-        "--record-keep",     "3",
-        "--detect-duration", "9",
-        "--drop-terms",      "drop.txt",
-        "--model",           "/opt/m",
+        "--on-device-lost",
+        "exit",
+        "--port",
+        "43007",
+        "--type-delay",
+        "5000",
+        "--record-dir",
+        "/tmp/rec",
+        "--record-keep",
+        "3",
+        "--detect-duration",
+        "9",
+        "--model",
+        "/opt/m",
         "--low-latency",
-        "--duck-output",     "0.4",
+        "--duck-output",
+        "0.4",
         "--trigger-passthrough",
         "--verbose",
     }));
@@ -982,7 +987,6 @@ test "flags set every setting they name" {
     try testing.expectEqualStrings("/tmp/rec", cfg.debug_recording.dir.?);
     try testing.expectEqual(@as(usize, 3), cfg.debug_recording.keep);
     try testing.expectEqual(@as(u32, 9), cfg.audio.detect_duration);
-    try testing.expectEqualStrings("drop.txt", cfg.drop_terms.?);
     try testing.expectEqualStrings("/opt/m", cfg.model.?);
     try testing.expect(cfg.trigger.low_latency);
     try testing.expectEqual(@as(f32, 0.4), cfg.trigger.duck_output.?);
@@ -995,9 +999,12 @@ test "the pw aliases still mean what they always did" {
     var cli = Cli{};
     const err = parseArgs(&cfg, &cli, argv(&.{
         "capsper",
-        "--pw-target",  "mic",
-        "--pw-channel", "MONO",
-        "--pw-gain",    "3.0",
+        "--pw-target",
+        "mic",
+        "--pw-channel",
+        "MONO",
+        "--pw-gain",
+        "3.0",
         "--pw-detect",
     }));
     try testing.expect(err == null);
@@ -1102,7 +1109,7 @@ test "expandPaths rewrites a leading tilde and leaves everything else" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var cfg = Config{ .model = "~/models/n", .drop_terms = "./drop.txt" };
+    var cfg = Config{ .model = "~/models/n", .debug_recording = .{ .dir = "./rec" } };
     try cfg.expandPaths(arena);
 
     const home = std.process.getEnvVarOwned(arena, "HOME") catch null;
@@ -1110,7 +1117,7 @@ test "expandPaths rewrites a leading tilde and leaves everything else" {
         try testing.expect(std.mem.startsWith(u8, cfg.model.?, h));
         try testing.expect(std.mem.endsWith(u8, cfg.model.?, "/models/n"));
     }
-    try testing.expectEqualStrings("./drop.txt", cfg.drop_terms.?);
+    try testing.expectEqualStrings("./rec", cfg.debug_recording.dir.?);
 }
 
 test "a bare tilde is treated as a filename, not a home directory" {

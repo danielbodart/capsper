@@ -275,6 +275,23 @@ export function wordEditDistance(refWords: string[], streamWords: string[]): Edi
     return { ops, refAlign, streamAlign, matches, substitutions, insertions, deletions };
 }
 
+/** Errors (deletions or substitutions) among the first `prefixWords`
+ *  reference words. Whole-file coverage cannot see a lost first word —
+ *  one deletion in 22 words still scores 95.5% — so session-start loss
+ *  needs its own count. Insertions do not consume a reference word and
+ *  are not counted. */
+export function countPrefixErrors(edit: EditResult, prefixWords = 3): number {
+    let refSeen = 0;
+    let errors = 0;
+    for (const op of edit.ops) {
+        if (op === "ins") continue;
+        refSeen++;
+        if (refSeen > prefixWords) break;
+        if (op !== "match") errors++;
+    }
+    return errors;
+}
+
 /** Render inline diff from edit alignment.
  *  Matched words shown as-is, [-deleted-], {+inserted+}, [~ref→stream~] */
 export function formatAlignment(edit: EditResult): string {
@@ -613,9 +630,12 @@ export interface Thresholds {
     maxWer?: number;
     maxGapSec?: number;
     maxRepetitions?: number;
+    /** Opt-in: errors allowed among the first 3 reference words. Unset
+     *  reports the count without gating on it. */
+    maxPrefixErrors?: number;
 }
 
-const DEFAULT_THRESHOLDS: Required<Thresholds> = {
+const DEFAULT_THRESHOLDS: Required<Omit<Thresholds, "maxPrefixErrors">> = {
     minCoverage: 90,
     maxWer: 30,
     maxGapSec: 10,
@@ -633,6 +653,7 @@ export interface TranscriptResult {
     substitutions?: number;
     insertions?: number;
     deletions?: number;
+    prefixErrors?: number;
     total?: number;
     maxGapSec: number;
     repetitions: { word: string; count: number }[];
@@ -694,9 +715,10 @@ export function assertTranscript(
         result.substitutions = edit.substitutions;
         result.insertions = edit.insertions;
         result.deletions = edit.deletions;
+        result.prefixErrors = countPrefixErrors(edit);
         result.total = total;
 
-        log(`Coverage: ${result.coverage}% (${edit.matches}/${total})  WER: ${result.wer}%  [S:${edit.substitutions} I:${edit.insertions} D:${edit.deletions}]  Gap: ${maxGapSec.toFixed(1)}s`);
+        log(`Coverage: ${result.coverage}% (${edit.matches}/${total})  WER: ${result.wer}%  [S:${edit.substitutions} I:${edit.insertions} D:${edit.deletions}]  PrefixErrors: ${result.prefixErrors}  Gap: ${maxGapSec.toFixed(1)}s`);
 
         if (repetitions.length > 0) {
             log(`Repetitions: ${repetitions.map(r => `"${r.word}" x${r.count}`).join(", ")}`);
@@ -706,6 +728,9 @@ export function assertTranscript(
 
         check(() => expect(result.coverage!).toBeGreaterThanOrEqual(t.minCoverage));
         check(() => expect(result.wer!).toBeLessThanOrEqual(t.maxWer));
+        if (thresholds?.maxPrefixErrors != null) {
+            check(() => expect(result.prefixErrors!).toBeLessThanOrEqual(thresholds.maxPrefixErrors!));
+        }
     } else {
         log(`Words: ${streamWords.length}, gap: ${maxGapSec.toFixed(1)}s`);
         check(() => expect(streamWords.length).toBeGreaterThan(0));

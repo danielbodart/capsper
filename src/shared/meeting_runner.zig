@@ -180,6 +180,17 @@ pub fn run(
 
     std.debug.print("Meeting sink '{s}' is up; select it as your output.\n", .{cfg.meeting.sink_name});
 
+    // Listening from the start, not only after a gate-1b close: the first
+    // session of a call needs the same pre-roll a resumed one gets, or the
+    // words that start the call fall in the time `Session.open` takes. It
+    // is the sink's monitor, not a microphone; it hears only what an app
+    // plays into capsper's own sink. Fails soft -- sessions then start
+    // the way they always did, without pre-roll.
+    listener = FarListener.open(cfg) catch |err| blk: {
+        log.warn("cannot listen for the first call: {}", .{err});
+        break :blk null;
+    };
+
     while (true) {
         // Saving settings from the console ends the process, and a call being
         // recorded at that moment should survive it as a finished file. The
@@ -200,6 +211,20 @@ pub fn run(
                     _ = gate.finish();
                     break :blk null;
                 };
+                // Carry in what the listener heard before and during the
+                // open, then stand it down: the session's own far capture
+                // is listening now, and two captures on one monitor would
+                // transcribe the same call twice over.
+                if (session) |*s| {
+                    if (listener) |*l| {
+                        l.drain(gpa);
+                        s.feedPreroll(gpa, l.preroll.items) catch |err| {
+                            log.warn("could not carry the pre-roll into the session: {}", .{err});
+                        };
+                        l.deinit(gpa);
+                        listener = null;
+                    }
+                }
             },
             .closed => {
                 // The application finally let go of the sink. That ends the
@@ -208,7 +233,12 @@ pub fn run(
                 if (session) |*s| s.close(gpa);
                 session = null;
                 if (listener) |*l| l.deinit(gpa);
-                listener = null;
+                // Fresh listener, so the next call's first session gets a
+                // pre-roll too (see the startup listener above).
+                listener = FarListener.open(cfg) catch |err| blk: {
+                    log.warn("cannot listen for the next call: {}", .{err});
+                    break :blk null;
+                };
             },
         }
 
@@ -251,10 +281,20 @@ pub fn run(
                 break :blk null;
             };
 
-            if (resumed) |preroll| {
+            // Before gate 1 has ever opened, far signal only fills the
+            // pre-roll: gate 1 opens the session (above) and carries it in.
+            // Letting the listener open one here as well would leave the
+            // gate believing nothing is open, and it would open a second
+            // session over the first on the next poll.
+            if (resumed != null and !gate.open) {
+                // pre-roll only; gate 1 will open the session
+            } else if (resumed) |_| {
                 if (Session.open(gpa, cfg, audio_channel, factory, &watch)) |opened| {
                     var started = opened;
-                    started.feedPreroll(gpa, preroll) catch |err| {
+                    // The snapshot above stops at poll time; take what
+                    // arrived while the session was opening too.
+                    l.drain(gpa);
+                    started.feedPreroll(gpa, l.preroll.items) catch |err| {
                         log.warn("could not carry the pre-roll into the session: {}", .{err});
                     };
                     // Only after `feedPreroll`, which reads the listener's buffer.
@@ -309,15 +349,27 @@ pub const TrackAsr = struct {
     /// -- everything still works, it just costs more.
     vad: ?*vad_backend.Vad,
 
-    /// Whether the gate has ever opened on this track.
+    /// Whether any non-zero audio has ever arrived on this track.
     ///
-    /// Only a statement about speech where there *is* a gate. With `vad` null
-    /// every chunk is wanted, so this goes true on the first chunk that is not
-    /// digital zero -- and a session is then never discarded for silence,
-    /// which is the only honest answer when nothing was listening for speech.
-    /// A missing `silero_vad.onnx` must cost encoder passes and nothing else;
-    /// it must never cost a recording.
+    /// What the discard rule at close reads, and deliberately not the gate's
+    /// answer: the gate is a cost optimisation, so its false negatives on a
+    /// quiet speaker must never delete a recording. Digital zero is the only
+    /// evidence here, as at gate 1b -- a track that carried samples is kept.
+    heard_audio: bool = false,
+
+    /// Whether the gate has ever opened on this track. Room capture reads
+    /// this for its discard rule, where an accidental key press is the
+    /// failure being guarded against; meeting capture deliberately does
+    /// not, and reads `heard_audio` instead.
     vad_fired: bool = false,
+
+    /// Chunks the gate rejected, held briefly in case the next chunk opens
+    /// it. A soft word onset can sit under the gate's threshold for a whole
+    /// chunk and only be recognised as speech by what follows it; without
+    /// this lookback that chunk is in the recording but never in the
+    /// transcript. Two chunks bounds the cost of a gate that never opens.
+    held: [2]?HeldChunk = .{ null, null },
+    held_len: usize = 0,
 
     /// The level of the last chunk the gate accepted as speech, for whatever
     /// wants to level this track. Null when the last chunk was not speech.
@@ -352,6 +404,12 @@ pub const TrackAsr = struct {
 
     const chunk_bytes: usize = 17_920;
 
+    const HeldChunk = struct {
+        pcm: []u8,
+        start_bytes: u64,
+        rms: f64,
+    };
+
     pub fn init(
         gpa: std.mem.Allocator,
         voice: webvtt.Voice,
@@ -374,6 +432,9 @@ pub const TrackAsr = struct {
     }
 
     pub fn deinit(self: *TrackAsr, gpa: std.mem.Allocator) void {
+        for (self.held[0..self.held_len]) |maybe| {
+            if (maybe) |h| gpa.free(h.pcm);
+        }
         if (self.vad) |v| v.deinit();
         self.cues.deinit();
         self.buffer.deinit(gpa);
@@ -396,6 +457,87 @@ pub const TrackAsr = struct {
         }
     }
 
+    /// Encode one chunk and attribute its text to the span of recording it
+    /// covers, starting at `start_bytes`. The one place text is produced, so
+    /// a held chunk encoded late still lands at its own position.
+    fn encodeChunk(
+        self: *TrackAsr,
+        gpa: std.mem.Allocator,
+        pcm: []const u8,
+        flush: bool,
+        start_bytes: u64,
+        rms: f64,
+        out: *webvtt.Transcript,
+    ) !void {
+        var text: []const u8 = "";
+        var owned: ?[]const u8 = null;
+        defer if (owned) |t| gpa.free(t);
+
+        const samples = try utils.pcmToFloat(gpa, pcm);
+        defer gpa.free(samples);
+
+        if (self.pipeline.transcribe(samples, flush, null) catch null) |result| {
+            gpa.free(result.words);
+            gpa.free(result.tokens);
+            gpa.free(result.token_frames);
+            owned = result.text;
+            text = result.text;
+        }
+
+        if (try self.cues.push(
+            webvtt.msFromBytes(start_bytes),
+            webvtt.msFromBytes(start_bytes + pcm.len),
+            rms,
+            text,
+        )) |cue| {
+            try out.add(cue);
+        }
+    }
+
+    /// Encode everything held back by the gate, in order, and let it go.
+    fn flushHeld(self: *TrackAsr, gpa: std.mem.Allocator, out: *webvtt.Transcript) !void {
+        for (self.held[0..self.held_len]) |maybe| {
+            if (maybe) |h| {
+                defer gpa.free(h.pcm);
+                try self.encodeChunk(gpa, h.pcm, false, h.start_bytes, h.rms, out);
+            }
+        }
+        self.held = .{ null, null };
+        self.held_len = 0;
+    }
+
+    /// Hold a gate-rejected chunk. When the hold is full the oldest chunk
+    /// goes to the cue builder unencoded, so cue timing still sees it pass.
+    fn holdChunk(
+        self: *TrackAsr,
+        gpa: std.mem.Allocator,
+        pcm: []const u8,
+        start_bytes: u64,
+        rms: f64,
+        out: *webvtt.Transcript,
+    ) !void {
+        if (self.held_len == self.held.len) {
+            const evicted = self.held[0].?;
+            gpa.free(evicted.pcm);
+            self.held[0] = self.held[1];
+            self.held_len -= 1;
+            if (try self.cues.push(
+                webvtt.msFromBytes(evicted.start_bytes),
+                webvtt.msFromBytes(evicted.start_bytes + chunk_bytes),
+                evicted.rms,
+                "",
+            )) |cue| {
+                try out.add(cue);
+            }
+        }
+        self.held[self.held_len] = .{
+            .pcm = try gpa.dupe(u8, pcm),
+            .start_bytes = start_bytes,
+            .rms = rms,
+        };
+        self.held_len += 1;
+    }
+
     fn runChunk(
         self: *TrackAsr,
         gpa: std.mem.Allocator,
@@ -405,13 +547,11 @@ pub const TrackAsr = struct {
     ) !void {
         const rms = utils.channelRms(pcm, 1, 0);
 
-        var text: []const u8 = "";
-        var owned: ?[]const u8 = null;
-        defer if (owned) |t| gpa.free(t);
-
         // The voice activity gate, where there is one. It answers for the whole
-        // chunk, because the encoder is fed whole chunks.
-        const wanted = if (self.vad) |v| v.shouldEncode(pcm) else true;
+        // chunk, because the encoder is fed whole chunks. A flush — the tail
+        // at close — bypasses it: the last word of a session is not the
+        // gate's to drop.
+        const wanted = flush or if (self.vad) |v| v.shouldEncode(pcm) else true;
 
         // The same answer drives the level controller, so it adapts to speech
         // and to nothing else. See `speech_rms`.
@@ -419,11 +559,13 @@ pub const TrackAsr = struct {
 
         const silent = std.mem.allEqual(u8, pcm, 0);
 
-        // What the discard rule reads at close. Digital zero is excluded
-        // deliberately: with no gate loaded every chunk is "wanted", and
-        // counting zeros would mark a track live on audio that is provably
-        // nothing at all.
+        // What the discard rule reads at close: any samples at all, gate or
+        // no gate. See `heard_audio`.
+        if (!silent) self.heard_audio = true;
         if (wanted and !silent) self.vad_fired = true;
+
+        const start_bytes = self.bytes_started;
+        self.bytes_started += pcm.len;
 
         // Digital zero is never speech, so it is not worth an encoder pass.
         // Skipping it is the same rule `ChunkedReader` applies to every other
@@ -446,31 +588,29 @@ pub const TrackAsr = struct {
         // audio skipped before the encoder must still move the recording's
         // clock, or every cue after it drifts early.
         if (wanted and !silent) {
-            const samples = try utils.pcmToFloat(gpa, pcm);
-            defer gpa.free(samples);
-
-            if (self.pipeline.transcribe(samples, flush, null) catch null) |result| {
-                gpa.free(result.words);
-                gpa.free(result.tokens);
-                gpa.free(result.token_frames);
-                owned = result.text;
-                text = result.text;
+            // The gate opened: anything it just rejected may have been this
+            // word's onset, so it goes through first, in order.
+            try self.flushHeld(gpa, out);
+            try self.encodeChunk(gpa, pcm, flush, start_bytes, rms, out);
+        } else if (!silent) {
+            try self.holdChunk(gpa, pcm, start_bytes, rms, out);
+        } else {
+            if (try self.cues.push(
+                webvtt.msFromBytes(start_bytes),
+                webvtt.msFromBytes(start_bytes + pcm.len),
+                rms,
+                "",
+            )) |cue| {
+                try out.add(cue);
             }
-        }
-
-        // The span of recording this chunk covers, which is where any text
-        // it produced is attributed.
-        const chunk_start_ms = webvtt.msFromBytes(self.bytes_started);
-        self.bytes_started += pcm.len;
-        const chunk_end_ms = webvtt.msFromBytes(self.bytes_started);
-
-        if (try self.cues.push(chunk_start_ms, chunk_end_ms, rms, text)) |cue| {
-            try out.add(cue);
         }
     }
 
     /// Push the tail through and close any open cue.
     pub fn finish(self: *TrackAsr, gpa: std.mem.Allocator, out: *webvtt.Transcript) !void {
+        // Held chunks first: at close there is no later chunk to open the
+        // gate for them, and the gate's guess is not worth a lost word.
+        try self.flushHeld(gpa, out);
         if (self.buffer.items.len > 0) {
             const tail = try gpa.dupe(u8, self.buffer.items);
             defer gpa.free(tail);
@@ -819,7 +959,28 @@ const Session = struct {
         }
     }
 
+    /// Read whatever is already queued in both capture pipes, without
+    /// waiting for more. Bounded, because the far end may still be
+    /// producing at close and chasing it would never finish.
+    fn drainCaptures(self: *Session, gpa: std.mem.Allocator) void {
+        var rounds: usize = 0;
+        while (rounds < 128) : (rounds += 1) {
+            var fds = [_]posix.pollfd{
+                .{ .fd = self.near.pipe_read_fd, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.far.pipe_read_fd, .events = posix.POLL.IN, .revents = 0 },
+            };
+            _ = posix.poll(&fds, 0) catch return;
+            if (fds[0].revents & posix.POLL.IN == 0 and fds[1].revents & posix.POLL.IN == 0) return;
+            self.readInto(gpa, fds[0], .near) catch {};
+            self.readInto(gpa, fds[1], .far) catch {};
+        }
+    }
+
     fn close(self: *Session, gpa: std.mem.Allocator) void {
+        // Audio written to the pipes since the last pump belongs in the
+        // file and the transcript, not in a pipe about to close.
+        self.drainCaptures(gpa);
+
         // Whatever arrived last still belongs in the file.
         self.pending.clearRetainingCapacity();
         self.mixer.flush(gpa, &self.pending) catch {};
@@ -836,9 +997,9 @@ const Session = struct {
 
         self.near_asr.finish(gpa, &self.transcript.doc) catch {};
         self.far_asr.finish(gpa, &self.transcript.doc) catch {};
-        // Read before the tracks are torn down, and after `finish`, which
-        // pushes the tail through the gate and can be what opens it.
-        const heard_speech = self.near_asr.vad_fired or self.far_asr.vad_fired;
+        // Read before the tracks are torn down. Non-zero audio, not the
+        // gate's opinion of it: see `heard_audio`.
+        const heard_audio = self.near_asr.heard_audio or self.far_asr.heard_audio;
         self.near_asr.deinit(gpa);
         self.far_asr.deinit(gpa);
 
@@ -854,13 +1015,12 @@ const Session = struct {
             self.discard(seconds, "nothing ever arrived from the far end");
             return;
         }
-        // Nobody spoke on either side. A meeting app can hold the sink over a
-        // room that is empty, or over one where the only sound is someone
-        // else's conversation two desks away -- audio both times, a meeting
-        // neither time. The gate is the thing that already knows the
-        // difference, so it is the thing that is asked.
-        if (!heard_speech) {
-            self.discard(seconds, "no speech on either track");
+        // Nothing but digital zero on either side. This used to ask the
+        // voice activity gate instead, which could delete a real meeting
+        // with a quiet speaker: the gate decides what is worth encoding,
+        // never what is worth keeping.
+        if (!heard_audio) {
+            self.discard(seconds, "no audio on either track");
             return;
         }
         std.debug.print("[meeting] session closed ({d:.1}s of audio)\n", .{seconds});
@@ -974,6 +1134,24 @@ const FarListener = struct {
 
         if (!self.signal.update(signal)) return null;
         return self.preroll.items;
+    }
+
+    /// Read everything already queued, without waiting. Called after a
+    /// session has opened: the listener's pipe kept filling while
+    /// `Session.open` ran (two pipelines, an echo canceller), and that
+    /// stretch belongs in the session too, not in a closing pipe.
+    fn drain(self: *FarListener, gpa: std.mem.Allocator) void {
+        var fds = [_]posix.pollfd{
+            .{ .fd = self.far.pipe_read_fd, .events = posix.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            _ = posix.poll(&fds, 0) catch return;
+            if (fds[0].revents & posix.POLL.IN == 0) return;
+            const n = posix.read(fds[0].fd, &self.read_buf) catch return;
+            if (n == 0) return;
+            self.keep(gpa, self.read_buf[0..n]) catch return;
+            fds[0].revents = 0;
+        }
     }
 
     /// Hold the tail of the far track, dropping whatever no longer fits.

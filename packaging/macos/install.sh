@@ -68,7 +68,6 @@ install_service() {
     # Optional args passed as key=value pairs
     for arg in "$@"; do
         case "$arg" in
-            drop-terms=*)  args+=("--drop-terms" "${arg#*=}") ;;
             record-dir=*)  args+=("--record-dir" "${arg#*=}") ;;
             low-latency)   args+=("--low-latency") ;;
             audio-gain=*)  args+=("--audio-gain" "${arg#*=}") ;;
@@ -143,8 +142,6 @@ extract_service_config() {
     local args_str
     args_str=$(echo "$args_json" | python3 -c "import sys,json; print(' '.join(json.load(sys.stdin).get('ProgramArguments',[])))" 2>/dev/null) || return 1
 
-    SAVED_DROP_TERMS=$(echo "$args_str" | sed -n 's/.*--drop-terms \([^ ]*\).*/\1/p')
-    SAVED_DROP_TERMS="${SAVED_DROP_TERMS:-}"
 
     SAVED_RECORDINGS_ENABLED=false
     echo "$args_str" | grep -q -- '--record-dir' && SAVED_RECORDINGS_ENABLED=true
@@ -194,17 +191,6 @@ cmd_install() {
             # Build service args
             local service_args=()
 
-            # Drop terms
-            echo ""
-            echo "=== Drop Terms (optional) ==="
-            echo "Suppress filler phrases (e.g. \"Thank you.\", \"you know\")."
-            if confirm_default_no "Do you have a drop terms file?"; then
-                printf 'Path to drop terms file: '
-                read -r drop_terms
-                if [ -n "$drop_terms" ]; then
-                    service_args+=("drop-terms=$drop_terms")
-                fi
-            fi
 
             # Debug recordings
             echo ""
@@ -231,17 +217,6 @@ cmd_install() {
         if ! $is_upgrade || $update_config; then
             local service_args=()
 
-            # Drop terms
-            echo ""
-            echo "=== Drop Terms (optional) ==="
-            echo "Suppress filler phrases (e.g. \"Thank you.\", \"you know\")."
-            if confirm_default_no "Do you have a drop terms file?"; then
-                printf 'Path to drop terms file: '
-                read -r drop_terms
-                if [ -n "$drop_terms" ]; then
-                    service_args+=("drop-terms=$drop_terms")
-                fi
-            fi
 
             # Debug recordings
             echo ""
@@ -258,7 +233,6 @@ cmd_install() {
             extract_service_config
 
             local service_args=()
-            [ -n "$SAVED_DROP_TERMS" ] && service_args+=("drop-terms=$SAVED_DROP_TERMS")
             $SAVED_RECORDINGS_ENABLED && service_args+=("record-dir=$RECORDINGS_DIR")
             $SAVED_LOW_LATENCY && service_args+=("low-latency")
             [ "$SAVED_GAIN" != "1.0" ] && [ "$SAVED_GAIN" != "1" ] && service_args+=("audio-gain=$SAVED_GAIN")

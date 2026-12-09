@@ -9,6 +9,13 @@ const log = std.log.scoped(.audio_capture);
 const StreamData = struct {
     stream: ?*pw.pw_stream = null,
     pipe_write_fd: posix.fd_t,
+    /// Buffers the realtime callback could not hand over (pipe full or a
+    /// short write). Counted, never logged from the realtime thread;
+    /// setActive(false) reports and clears it.
+    dropped_buffers: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// When the current connect was asked for, so the first buffer's
+    /// arrival can be timed. Reset on every connect; 0 = not waiting.
+    connect_requested_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
     /// The gain asked for, kept because asking is not the same as it landing.
     ///
@@ -89,12 +96,18 @@ pub const AudioCapture = struct {
     pub fn init(opts: Options) !AudioCapture {
         const target = opts.target;
         const channel_position = opts.channel;
-        // Create pipe for passing PCM from PipeWire thread to main thread
+        // Create pipe for passing PCM from PipeWire thread to main thread.
+        // The write end is non-blocking: the realtime callback must drop a
+        // buffer rather than block PipeWire's thread on a full pipe. The
+        // read end stays blocking; its readers poll or block on it.
         const pipe_fds = try posix.pipe();
         errdefer {
             posix.close(pipe_fds[0]);
             posix.close(pipe_fds[1]);
         }
+        const write_flags = try posix.fcntl(pipe_fds[1], std.os.linux.F.GETFL, 0);
+        const nonblock: usize = @as(u32, @bitCast(std.os.linux.O{ .NONBLOCK = true }));
+        _ = try posix.fcntl(pipe_fds[1], std.os.linux.F.SETFL, write_flags | nonblock);
 
         // Initialize PipeWire library
         pw.pw_init(null, null);
@@ -195,6 +208,7 @@ pub const AudioCapture = struct {
                 }
                 self.connected_to_target = target_here;
             }
+            self.stream_data.connect_requested_ns.store(@intCast(std.time.nanoTimestamp()), .monotonic);
             _ = pw.pw_connect_capture(self.stream, 16000, self.channel_position);
             if (self.monitor != null) {
                 if (self.connected_to_target) {
@@ -205,6 +219,11 @@ pub const AudioCapture = struct {
             }
         } else {
             _ = pw.pw_stream_disconnect(self.stream);
+            self.stream_data.connect_requested_ns.store(0, .monotonic);
+            const dropped = self.stream_data.dropped_buffers.swap(0, .monotonic);
+            if (dropped > 0) {
+                log.warn("dropped {d} capture buffer(s) the consumer did not read in time", .{dropped});
+            }
         }
     }
 
@@ -361,7 +380,28 @@ fn onProcess(userdata: ?*anyopaque) callconv(.c) void {
     const base: [*]u8 = @ptrCast(d.data orelse return);
     const audio_data = base[chunk.*.offset..][0..chunk.*.size];
 
-    // Write to pipe — non-blocking best-effort. If the pipe is full,
-    // the main thread isn't reading fast enough and we drop this buffer.
-    _ = posix.write(data.pipe_write_fd, audio_data) catch {};
+    // First buffer after a connect: report how long the stream took to
+    // deliver. In per-press mode this is the window in which speech is
+    // never sampled, so it is the number to watch for lost first words.
+    const requested_ns = data.connect_requested_ns.swap(0, .monotonic);
+    if (requested_ns != 0) {
+        const elapsed_ms = @divTrunc(@as(i64, @intCast(std.time.nanoTimestamp())) - requested_ns, std.time.ns_per_ms);
+        log.info("capture first buffer {d} ms after connect", .{elapsed_ms});
+    }
+
+    // Write to pipe — the write end is non-blocking. Loop over short
+    // writes; on WouldBlock the main thread isn't reading fast enough,
+    // so count the drop and move on rather than stall this thread.
+    var written: usize = 0;
+    while (written < audio_data.len) {
+        const n = posix.write(data.pipe_write_fd, audio_data[written..]) catch {
+            _ = data.dropped_buffers.fetchAdd(1, .monotonic);
+            return;
+        };
+        if (n == 0) {
+            _ = data.dropped_buffers.fetchAdd(1, .monotonic);
+            return;
+        }
+        written += n;
+    }
 }

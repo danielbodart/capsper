@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const nemo_mel = @import("shared/nemo_mel.zig");
 const nemotron_tokenizer = @import("shared/tokenizer.zig");
-const ContextGraph = @import("shared/context_graph.zig").ContextGraph;
 const backend = @import("backend/init.zig");
 const pipeline_mod = @import("backend/pipeline.zig");
 const Pipeline = pipeline_mod.Pipeline;
@@ -38,11 +37,17 @@ var duck_gain: f32 = 1;
 /// would otherwise hold the speakers down for as long as it ran -- and the room
 /// latch never does, because latching is not holding.
 fn liveWithDuck(live: bool) void {
-    if (live and !duck.?.hold(duck_gain)) {
-        std.debug.print("No output to turn down yet; the speakers stay as they are\n", .{});
-    }
+    // Connect capture first: in per-press mode every millisecond before
+    // setLive is speech never sampled. Ducking still lands during the
+    // stream's connect time, before its first buffer can arrive.
     server_mod.setLive(live);
-    if (!live) duck.?.release();
+    if (live) {
+        if (!duck.?.hold(duck_gain)) {
+            std.debug.print("No output to turn down yet; the speakers stay as they are\n", .{});
+        }
+    } else {
+        duck.?.release();
+    }
 }
 
 pub fn main() !void {
@@ -259,66 +264,8 @@ pub fn main() !void {
     defer allocator.free(nemo_tokens_data);
     var nemo_token_map = nemotron_tokenizer.loadTokenMap(nemo_tokens_data);
 
-    // Read drop terms file (newline-separated, one term per line)
-    var drop_terms: []const []const u8 = &.{};
-    if (cfg.drop_terms) |dpath| {
-        const dt_file = std.fs.cwd().openFile(dpath, .{}) catch |err| {
-            std.debug.print("Failed to open drop terms file '{s}': {}\n", .{ dpath, err });
-            return;
-        };
-        defer dt_file.close();
-
-        const dt_raw = dt_file.readToEndAlloc(allocator, 8192) catch |err| {
-            std.debug.print("Failed to read drop terms file: {}\n", .{err});
-            return;
-        };
-        defer allocator.free(dt_raw);
-
-        var terms_list = std.ArrayListUnmanaged([]const u8){};
-        var lines = std.mem.splitScalar(u8, dt_raw, '\n');
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (trimmed.len == 0) continue;
-            const duped = try allocator.dupe(u8, trimmed);
-            try terms_list.append(allocator, duped);
-        }
-        drop_terms = try terms_list.toOwnedSlice(allocator);
-        std.debug.print("Drop terms: {d} terms from {s}\n", .{ drop_terms.len, dpath });
-    }
-    defer {
-        for (drop_terms) |term| allocator.free(term);
-        if (drop_terms.len > 0) allocator.free(drop_terms);
-    }
-
-    // Build context graph for drop terms (filler suppression via negative bias)
-    var nemo_context_graph: ?*ContextGraph = null;
-    defer if (nemo_context_graph) |cg| {
-        cg.deinit();
-        allocator.destroy(cg);
-    };
-    if (drop_terms.len > 0) {
-        var bias_scores = std.ArrayListUnmanaged(f32){};
-        defer bias_scores.deinit(allocator);
-        for (0..drop_terms.len) |_| {
-            try bias_scores.append(allocator, -4.0);
-        }
-
-        const cg = try allocator.create(ContextGraph);
-        cg.* = try ContextGraph.init(
-            allocator,
-            &nemo_token_map,
-            drop_terms,
-            bias_scores.items,
-            4.0, // context_score (base penalty magnitude)
-            2.0, // depth_scaling (TurboBias recommended for RNNT)
-            cfg.verbose,
-        );
-        nemo_context_graph = cg;
-        std.debug.print("Context graph: {d} suppression phrases\n", .{drop_terms.len});
-    }
-
     // Load ASR backend (selected at compile time via -Dbackend)
-    var backend_state = backend.load(allocator, resolved_model_path, nemo_filterbank, &nemo_token_map, nemo_context_graph, cfg.verbose) orelse return;
+    var backend_state = backend.load(allocator, resolved_model_path, nemo_filterbank, &nemo_token_map, cfg.verbose) orelse return;
     defer backend_state.deinit();
     const pipeline_factory = PipelineFactory{ .backend = backend_state };
 
@@ -350,7 +297,6 @@ pub fn main() !void {
         var server2 = Server.init(allocator, pipeline_factory, .{
             .cfg = &stream_cfg,
             .audio_channel = audio_channel,
-            .drop_terms = drop_terms,
         });
         server2.handleDataStream(file.handle, 1) catch |err| {
             std.debug.print("Stream error: {}\n", .{err});
@@ -527,7 +473,6 @@ pub fn main() !void {
         .audio_channel = audio_channel,
         .want_local = want_local,
         .type_callback = type_callback,
-        .drop_terms = drop_terms,
         .recorder = recorder,
     });
     try server.run();
@@ -565,7 +510,6 @@ fn runMeeting(
 ) void {
     meeting_runner.run(allocator, cfg, audio_channel, factory) catch {};
 }
-
 
 /// Prime the pipeline on a short known file so the first real utterance does
 /// not pay for CoreML ANE warm-up or the first ORT session's setup. The file ships

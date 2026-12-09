@@ -2,7 +2,6 @@
 /// Loads encoder + fused decoder+joint CoreML models.
 const std = @import("std");
 const tokenizer = @import("../../shared/tokenizer.zig");
-const ContextGraph = @import("../../shared/context_graph.zig").ContextGraph;
 const pipeline_mod = @import("pipeline.zig");
 const Pipeline = pipeline_mod.CoreMLPipeline;
 const Config = pipeline_mod.CoreMLConfig;
@@ -12,7 +11,6 @@ pub const BackendState = struct {
     verbose: bool,
     filterbank: []const f32,
     token_map: *tokenizer.TokenMap,
-    context_graph: ?*const ContextGraph,
     coreml_models: *pipeline_mod.CapsperCoreMLModels,
 
     pub fn createPipeline(self: *BackendState, alloc: std.mem.Allocator) !*Pipeline {
@@ -20,7 +18,6 @@ pub const BackendState = struct {
             .models = self.coreml_models,
             .filterbank = self.filterbank,
             .token_map = self.token_map,
-            .context_graph = self.context_graph,
         };
         const p = try alloc.create(Pipeline);
         p.* = try Pipeline.init(alloc, config, self.verbose);
@@ -38,7 +35,6 @@ pub fn load(
     model_path: [:0]const u8,
     filterbank: []const f32,
     token_map: *tokenizer.TokenMap,
-    context_graph: ?*const ContextGraph,
     verbose: bool,
 ) ?*BackendState {
     const state = allocator.create(BackendState) catch {
@@ -59,7 +55,6 @@ pub fn load(
         .verbose = verbose,
         .filterbank = filterbank,
         .token_map = token_map,
-        .context_graph = context_graph,
         .coreml_models = coreml_load(coreml_path.ptr) orelse {
             std.debug.print("Failed to load CoreML models\n", .{});
             allocator.destroy(state);

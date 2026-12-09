@@ -13,9 +13,6 @@ const NemoMelState = mel_state_mod.NemoMelState;
 const tokenizer = @import("../../shared/tokenizer.zig");
 const asr_types = @import("../../shared/asr_types.zig");
 const utils = @import("../../shared/utils.zig");
-const context_graph_mod = @import("../../shared/context_graph.zig");
-const ContextGraph = context_graph_mod.ContextGraph;
-const ContextState = context_graph_mod.ContextState;
 
 pub const TranscribeResult = asr_types.TranscribeResult;
 pub const Timing = asr_types.Timing;
@@ -62,7 +59,6 @@ pub const NemotronConfig = struct {
     mem_info: *ort_c.OrtMemoryInfo,
     filterbank: []const f32,
     token_map: *const tokenizer.TokenMap,
-    context_graph: ?*const ContextGraph = null,
 };
 
 pub const NemotronPipeline = struct {
@@ -99,9 +95,6 @@ pub const NemotronPipeline = struct {
     // Cursor: how much of emitted_text has been returned to the caller
     emit_cursor: usize = 0,
 
-    // Context biasing trie state (Aho-Corasick position)
-    trie_state: *const ContextState = undefined, // set in init
-
     pub fn init(allocator: std.mem.Allocator, config: NemotronConfig, verbose: bool) !NemotronPipeline {
         const cache_ch_size = ENC_LAYERS * 1 * CACHE_CH_DIM * ENC_DIM;
         const cache_time_size = ENC_LAYERS * 1 * ENC_DIM * CACHE_TIME_DIM;
@@ -123,7 +116,7 @@ pub const NemotronPipeline = struct {
         errdefer allocator.free(dec_state2);
         @memset(dec_state2, 0);
 
-        var pipeline = NemotronPipeline{
+        const pipeline = NemotronPipeline{
             .allocator = allocator,
             .config = config,
             .verbose = verbose,
@@ -133,9 +126,6 @@ pub const NemotronPipeline = struct {
             .dec_state1 = dec_state1,
             .dec_state2 = dec_state2,
         };
-        if (config.context_graph) |cg| {
-            pipeline.trie_state = cg.root;
-        }
         return pipeline;
     }
 
@@ -169,7 +159,9 @@ pub const NemotronPipeline = struct {
         const emitted_before = self.emitted_text.items.len;
         try self.processEncoderChunks();
 
-        // On flush: process any remaining partial mel frames
+        // On flush: compute the mel frames feed withheld for right context,
+        // then process any remaining partial mel frames.
+        if (flush) try self.mel.finish();
         if (flush and self.mel.n_frames > self.mel_frame_cursor) {
             try self.processPartialChunk();
         }
@@ -245,9 +237,6 @@ pub const NemotronPipeline = struct {
         self.stall_chunks = 0;
         self.emitted_text.clearRetainingCapacity();
         self.emit_cursor = 0;
-        if (self.config.context_graph) |cg| {
-            self.trie_state = cg.root;
-        }
     }
 
     // ─── Internal: encoder + decoder ─────────────────────────────────────────
@@ -485,24 +474,11 @@ pub const NemotronPipeline = struct {
                     if (o.*) |v| api.ReleaseValue.?(v);
                 };
 
-                // Argmax over logits (with context biasing)
+                // Argmax over logits
                 var logits_raw: ?*f32 = null;
                 try ort_c.check(api, api.GetTensorMutableData.?(dec_outs[0].?, @ptrCast(&logits_raw)));
                 const logits: [*]f32 = @ptrCast(logits_raw.?);
 
-                // Apply context biasing: boost/suppress tokens reachable from current trie state.
-                // Only bias direct children of current state (not failure chain) to avoid
-                // penalizing common tokens like "you" when a suppression phrase starts with them.
-                if (self.config.context_graph != null) {
-                    var iter = self.trie_state.next.iterator();
-                    while (iter.next()) |entry| {
-                        const tok_id = entry.key_ptr.*;
-                        const child = entry.value_ptr.*;
-                        if (tok_id >= 0 and tok_id < tokenizer.VOCAB_SIZE) {
-                            logits[@intCast(tok_id)] += child.token_score;
-                        }
-                    }
-                }
 
                 var best: i32 = 0;
                 var best_val: f32 = logits[0];
@@ -541,14 +517,6 @@ pub const NemotronPipeline = struct {
                     break;
                 }
 
-                // Advance trie state on non-blank emission (skip punctuation
-                // so ", you know" still matches the phrase "you know")
-                if (self.config.context_graph) |cg| {
-                    if (!tokenizer.isPunctuation(self.config.token_map, best)) {
-                        const step = cg.forwardOneStep(self.trie_state, best);
-                        self.trie_state = step.next_state;
-                    }
-                }
 
                 // Emit token
                 self.last_token = best;

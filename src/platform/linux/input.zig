@@ -541,7 +541,6 @@ pub const InputHandler = struct {
 
         self.ungrabAll();
 
-
         if (self.uinput_fd >= 0) {
             doIoctl(self.uinput_fd, UI_DEV_DESTROY, 0) catch {};
             posix.close(self.uinput_fd);
@@ -1049,14 +1048,18 @@ pub const InputHandler = struct {
         defer self.devices_mutex.unlock();
 
         const state_size = (KEY_MAX + 7) / 8 + 1;
+        var any_read = false;
         for (self.devices) |maybe_dev| {
             const dev = maybe_dev orelse continue;
             if (dev.dead) continue;
             var state: [state_size]u8 = std.mem.zeroes([state_size]u8);
             doIoctl(dev.state_fd, EVIOCGKEY(state_size), @intFromPtr(&state)) catch continue;
+            any_read = true;
             if (hasKeyBit(&state, self.trigger_key)) return true;
         }
-        return false;
+        // Only a successful read can prove the key is up. If every ioctl
+        // failed, "not held" would force-release a genuine press.
+        return !any_read;
     }
 
     fn ungrabAll(self: *InputHandler) void {
@@ -1073,7 +1076,6 @@ pub const InputHandler = struct {
             }
         }
     }
-
 };
 
 // ──── Standalone helpers ────
@@ -1216,9 +1218,9 @@ test "ascii_map digit/symbol pairs share keycodes" {
 test "ascii_map punctuation pairs share keycodes" {
     // Unshifted/shifted punctuation pairs
     const pairs = .{
-        .{ '-', '_' }, .{ '=', '+' }, .{ '[', '{' }, .{ ']', '}' },
+        .{ '-', '_' },  .{ '=', '+' }, .{ '[', '{' },  .{ ']', '}' },
         .{ '\\', '|' }, .{ ';', ':' }, .{ '\'', '"' }, .{ ',', '<' },
-        .{ '.', '>' }, .{ '/', '?' }, .{ '`', '~' },
+        .{ '.', '>' },  .{ '/', '?' }, .{ '`', '~' },
     };
     inline for (pairs) |pair| {
         const unshifted = ascii_map[pair[0]].?;
@@ -1651,7 +1653,6 @@ test "ioctl constants: UI_DEV_CREATE and UI_DEV_DESTROY" {
     try std.testing.expectEqual(@as(u32, 0x00005501), UI_DEV_CREATE);
     try std.testing.expectEqual(@as(u32, 0x00005502), UI_DEV_DESTROY);
 }
-
 
 // ──── Injection tests ────
 //

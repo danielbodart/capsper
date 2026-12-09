@@ -28,10 +28,8 @@ const wavDir = process.env.TEST_WAV_DIR ?? "test";
 const wavPath = (name: string) => `${wavDir}/${name}.wav`;
 
 // --- Extra server args from env ---
-const dropTerms = process.env.DROP_TERMS ?? "test/drop-terms-nemotron.txt";
 const extraServerArgs: string[] = [
     ...(process.env.ASR_MODEL ? ["--model", process.env.ASR_MODEL] : []),
-    "--drop-terms", dropTerms,
 ];
 
 // --- Load test cases from .test.json files ---

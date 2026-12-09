@@ -70,11 +70,10 @@ install_service() {
     local model_dir="$4"
     local target="${5:-}"
     local with_updates="${6:-false}"
-    local drop_terms="${7:-}"
-    local enable_recordings="${8:-false}"
-    local low_latency="${9:-false}"
-    local gain="${10:-1.0}"
-    local tcp_port="${11:-}"
+    local enable_recordings="${7:-false}"
+    local low_latency="${8:-false}"
+    local gain="${9:-1.0}"
+    local tcp_port="${10:-}"
 
     local service_dir="$HOME/.config/systemd/user"
     mkdir -p "$service_dir"
@@ -85,7 +84,6 @@ install_service() {
     fi
     exec_start="$exec_start --model $model_dir/nemotron"
     [ -n "$target" ] && exec_start="$exec_start --audio-target $target"
-    [ -n "$drop_terms" ] && exec_start="$exec_start --drop-terms $drop_terms"
     if $enable_recordings; then
         mkdir -p "$RECORDINGS_DIR"
         exec_start="$exec_start --record-dir $RECORDINGS_DIR"
@@ -140,9 +138,6 @@ extract_service_config() {
 
     SAVED_TARGET=$(echo "$exec_start" | sed -n 's/.*--\(audio\|pw\)-target \([^ ]*\).*/\2/p')
     SAVED_TARGET="${SAVED_TARGET:-}"
-
-    SAVED_DROP_TERMS=$(echo "$exec_start" | sed -n 's/.*--drop-terms \([^ ]*\).*/\1/p')
-    SAVED_DROP_TERMS="${SAVED_DROP_TERMS:-}"
 
     SAVED_RECORDINGS_ENABLED=false
     echo "$exec_start" | grep -q -- '--record-dir' && SAVED_RECORDINGS_ENABLED=true
@@ -293,17 +288,6 @@ cmd_install() {
                 echo "Using default device, channel: FL, gain: 1.0"
             fi
 
-            local drop_terms=""
-            echo ""
-            echo "=== Drop Terms (optional) ==="
-            echo "Suppress filler phrases (e.g. \"Thank you.\", \"you know\")."
-            if confirm_default_no "Do you have a drop terms file?"; then
-                printf 'Path to drop terms file: '
-                read -r drop_terms
-                if [ -n "$drop_terms" ] && [ ! -f "$drop_terms" ]; then
-                    echo "WARNING: File not found: $drop_terms (continuing anyway)"
-                fi
-            fi
 
             local enable_recordings=false
             echo ""
@@ -323,7 +307,7 @@ cmd_install() {
                 low_latency=true
             fi
 
-            install_service "$project_dir" "$SCRIPT_DIR/bin/capsper" "$channel" "$SCRIPT_DIR/models" "$target" false "$drop_terms" $enable_recordings $low_latency "$gain"
+            install_service "$project_dir" "$SCRIPT_DIR/bin/capsper" "$channel" "$SCRIPT_DIR/models" "$target" false $enable_recordings $low_latency "$gain"
         fi
     else
         echo "=== Capsper Installer ==="
@@ -353,17 +337,6 @@ cmd_install() {
                 echo "Using default device, channel: FL, gain: 1.0"
             fi
 
-            local drop_terms=""
-            echo ""
-            echo "=== Drop Terms (optional) ==="
-            echo "Suppress filler phrases (e.g. \"Thank you.\", \"you know\")."
-            if confirm_default_no "Do you have a drop terms file?"; then
-                printf 'Path to drop terms file: '
-                read -r drop_terms
-                if [ -n "$drop_terms" ] && [ ! -f "$drop_terms" ]; then
-                    echo "WARNING: File not found: $drop_terms (continuing anyway)"
-                fi
-            fi
 
             local enable_recordings=false
             echo ""
@@ -401,7 +374,7 @@ cmd_install() {
                 enable_updates=false
             fi
 
-            install_service "$INSTALL_DIR" "$INSTALL_DIR/current/bin/capsper" "$channel" "$INSTALL_DIR/models" "$target" $enable_updates "$drop_terms" $enable_recordings $low_latency "$gain" "$tcp_port"
+            install_service "$INSTALL_DIR" "$INSTALL_DIR/current/bin/capsper" "$channel" "$INSTALL_DIR/models" "$target" $enable_updates $enable_recordings $low_latency "$gain" "$tcp_port"
 
             if $enable_updates; then
                 install_update_timer
@@ -411,7 +384,7 @@ cmd_install() {
             extract_service_config
 
             if has_auto_update; then
-                install_service "$INSTALL_DIR" "$INSTALL_DIR/current/bin/capsper" "$SAVED_CHANNEL" "$INSTALL_DIR/models" "$SAVED_TARGET" true "$SAVED_DROP_TERMS" "$SAVED_RECORDINGS_ENABLED" "$SAVED_LOW_LATENCY" "$SAVED_GAIN" "$SAVED_TCP_PORT"
+                install_service "$INSTALL_DIR" "$INSTALL_DIR/current/bin/capsper" "$SAVED_CHANNEL" "$INSTALL_DIR/models" "$SAVED_TARGET" true "$SAVED_RECORDINGS_ENABLED" "$SAVED_LOW_LATENCY" "$SAVED_GAIN" "$SAVED_TCP_PORT"
             else
                 local enable_updates=true
                 echo ""
@@ -419,7 +392,7 @@ cmd_install() {
                     enable_updates=false
                 fi
 
-                install_service "$INSTALL_DIR" "$INSTALL_DIR/current/bin/capsper" "$SAVED_CHANNEL" "$INSTALL_DIR/models" "$SAVED_TARGET" $enable_updates "$SAVED_DROP_TERMS" "$SAVED_RECORDINGS_ENABLED" "$SAVED_LOW_LATENCY" "$SAVED_GAIN" "$SAVED_TCP_PORT"
+                install_service "$INSTALL_DIR" "$INSTALL_DIR/current/bin/capsper" "$SAVED_CHANNEL" "$INSTALL_DIR/models" "$SAVED_TARGET" $enable_updates "$SAVED_RECORDINGS_ENABLED" "$SAVED_LOW_LATENCY" "$SAVED_GAIN" "$SAVED_TCP_PORT"
 
                 if $enable_updates; then
                     install_update_timer

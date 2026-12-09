@@ -10,6 +10,7 @@ pub const AutoGain = struct {
     target_db: f32 = -15.0, // target speech RMS level
     alpha: f32 = 0.1, // exponential smoothing factor
     max_gain: f32 = 10.0, // PipeWire caps software gain at 10x (+20 dB)
+    min_gain: f32 = 0.1, // -20 dB: enough to unclip a hot interface
 
     /// Feed speech chunk RMS. Returns new gain if changed >1%, null if stable.
     /// measured_db is post-gain (PipeWire already applied current gain).
@@ -17,15 +18,20 @@ pub const AutoGain = struct {
         const db: f32 = @floatCast(utils.rmsToDb(rms));
         if (db < -50) return null; // too quiet to measure reliably
 
-        // Closed-loop: adjust gain so post-gain level reaches target_db
+        // Closed-loop: adjust gain so post-gain level reaches target_db.
+        // Attenuation included: a hot microphone left at unity stays
+        // clipped, and clipped samples are gone before the model sees them.
         const adjustment = std.math.pow(f32, 10.0, (self.target_db - db) / 20.0);
-        const ideal = @max(self.current_gain * adjustment, 1.0); // never attenuate below unity
+        const ideal = @max(self.current_gain * adjustment, self.min_gain);
 
         // Exponential smoothing
         const new_gain = self.current_gain * (1.0 - self.alpha) + ideal * self.alpha;
-        const final_gain = @min(@max(new_gain, 1.0), self.max_gain);
+        const final_gain = @min(@max(new_gain, self.min_gain), self.max_gain);
 
-        if (@abs(final_gain - self.current_gain) < 0.01) return null;
+        // Relative, not absolute: at a gain of 0.2 an absolute 0.01 step is
+        // 5% of the way there, and stopping there leaves a loud track
+        // decibels from target.
+        if (@abs(final_gain - self.current_gain) < 0.01 * self.current_gain) return null;
         self.current_gain = final_gain;
         return final_gain;
     }
@@ -80,14 +86,16 @@ test "very quiet signal below -50 dB returns null" {
     try std.testing.expect(result == null);
 }
 
-test "gain never drops below unity" {
+test "loud signal attenuates below unity but not below the floor" {
     var ag = AutoGain{};
-    // Very loud signal — would want to attenuate, but unity floor prevents it
-    const result = ag.update(1.0); // 0 dB, well above target
-    if (result) |g| {
-        try std.testing.expect(g >= 1.0);
+    // 0 dB sustained: post-gain level falls as the gain does, as live.
+    for (0..100) |_| {
+        _ = ag.update(1.0 * @as(f64, ag.current_gain));
     }
-    try std.testing.expect(ag.current_gain >= 1.0);
+    try std.testing.expect(ag.current_gain < 1.0);
+    try std.testing.expect(ag.current_gain >= ag.min_gain);
+    // Converges near the -15 dB target: 10^(-15/20) ≈ 0.178.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.178), ag.current_gain, 0.05);
 }
 
 test "very quiet signal can reach high gain but stays under max" {

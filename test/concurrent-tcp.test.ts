@@ -7,10 +7,8 @@ import {
 } from "./helpers";
 
 
-const dropTerms = process.env.DROP_TERMS ?? "test/drop-terms-nemotron.txt";
 const extraServerArgs: string[] = [
     ...(process.env.ASR_MODEL ? ["--model", process.env.ASR_MODEL] : []),
-    "--drop-terms", dropTerms,
 ];
 
 describe("concurrent TCP", () => {
