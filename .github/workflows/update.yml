@@ -1,6 +1,6 @@
 # Every dependency moves once a week, in the window all of danielbodart's
 # repositories share: Sunday 21:23 UTC, two hours before nix-config takes its
-# own inputs on the same nixos-26.05. What moves: every flake input, each
+# own inputs on the same nixos-unstable. What moves: every flake input, each
 # tool in mise.toml to the latest patch of its minor (a minor moves by
 # hand), fulcio-codesign, danielbodart's own, to its latest
 # release, build.zig.zon's dependencies to their upstream's latest release

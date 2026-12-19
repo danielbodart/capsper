@@ -10,7 +10,7 @@
     # the release binary is patched against whatever nixpkgs it is handed
     # (nix/package.nix), and asks of its glibc and PipeWire no more than any
     # distribution's.
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
   outputs =
