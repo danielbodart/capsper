@@ -12,6 +12,8 @@ const PipelineFactory = server_mod.PipelineFactory;
 const TypeCallback = server_mod.TypeCallback;
 const AudioCapture = @import("platform/audio.zig").AudioCapture;
 const OutputDuck = @import("platform/output_duck.zig").OutputDuck;
+const BluetoothVoice = @import("platform/bt_voice.zig").BluetoothVoice;
+const bt_voice_session = @import("shared/bt_voice_session.zig");
 const input_mod = @import("platform/input.zig");
 const InputHandler = input_mod.InputHandler;
 const utils = @import("shared/utils.zig");
@@ -426,6 +428,18 @@ pub fn main() !void {
         try input_handler.?.start();
     }
 
+    // The talk button of a Bluetooth headset, as a second trigger. On its own
+    // thread, never on the input thread: it waits on PipeWire and on a clock.
+    if (cfg.trigger.bluetooth_voice and !cli.dry_run) {
+        if (trigger_key == null) {
+            std.debug.print("trigger.bluetooth_voice needs trigger.key; ignoring it\n", .{});
+        } else if (std.Thread.spawn(.{}, runBluetoothVoice, .{cfg.trigger.bluetooth_voice_silence_ms})) |t| {
+            t.detach();
+        } else |err| {
+            std.debug.print("Could not start the Bluetooth voice trigger: {}\n", .{err});
+        }
+    }
+
     // Meeting capture runs beside dictation and the TCP server rather than
     // instead of them, because the case for it is ordinary: mute yourself in a
     // call, dictate a note about what was just said into another window, and
@@ -486,6 +500,73 @@ pub fn main() !void {
     // turned on to look at its settings should still be there when you do.
     if (run_http and !want_local and !want_tcp and !want_meeting) {
         while (true) std.Thread.sleep(std.time.ns_per_hour);
+    }
+}
+
+/// Start and end push-to-talk sessions from a Bluetooth headset's talk button.
+///
+/// PipeWire callbacks run on the watcher's own thread loop. The decisions and
+/// the silence clock run here, every 100 ms or when the watcher says
+/// something changed. The headset sends nothing on release, so the session
+/// ends on silence, or when the headset clears the flag.
+///
+/// Never ducks the output: this calls `setLiveFrom`, not `liveWithDuck`.
+fn runBluetoothVoice(silence_ms: u32) void {
+    var bt = BluetoothVoice.init() catch |err| {
+        std.debug.print("Bluetooth voice trigger unavailable: {}\n", .{err});
+        return;
+    };
+    defer bt.deinit();
+    std.debug.print("Bluetooth voice trigger ready (silence {d} ms)\n", .{silence_ms});
+
+    var trig = bt_voice_session.VoiceTrigger{
+        .silence_ns = bt_voice_session.silenceNs(silence_ms),
+    };
+    if (silence_ms < bt_voice_session.min_silence_ms) {
+        std.debug.print("trigger.bluetooth_voice_silence_ms {d} is too short; using {d}\n", .{
+            silence_ms, bt_voice_session.min_silence_ms,
+        });
+    }
+    // The node of the headset that owns the live session.
+    var owner_buf: [128]u8 = undefined;
+    var owner: ?[:0]const u8 = null;
+    var node_buf: [128]u8 = undefined;
+
+    while (true) {
+        var fds = [_]std.posix.pollfd{.{ .fd = bt.fd(), .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 100) catch 0;
+        bt.drain();
+
+        const live = trig.state == .live;
+        const node = bt.activeNode(if (live) owner else null, &node_buf);
+        // While live, only the owner counts: a different headset is a false.
+        const voice = node != null and (!live or std.mem.eql(u8, node.?, owner.?));
+
+        var decision: bt_voice_session.VoiceTrigger.Decision = .none;
+        var reason: []const u8 = if (voice) "silence" else "headset";
+        if (live and server_mod.sessionTargetFailed()) {
+            decision = trig.abandon();
+            reason = "capture failed";
+        } else {
+            decision = trig.step(voice, server_mod.monotonicNs(), server_mod.last_speech_ns.load(.monotonic));
+        }
+
+        switch (decision) {
+            .start => {
+                const n = node.?;
+                @memcpy(owner_buf[0..n.len], n);
+                owner_buf[n.len] = 0;
+                owner = owner_buf[0..n.len :0];
+                std.debug.print("bluetooth voice: started on {s}\n", .{owner.?});
+                server_mod.setLiveFrom(.bluetooth, true, owner.?);
+            },
+            .end => {
+                std.debug.print("bluetooth voice: ended on {s} ({s})\n", .{ owner.?, reason });
+                server_mod.setLiveFrom(.bluetooth, false, null);
+                owner = null;
+            },
+            .none => {},
+        }
     }
 }
 

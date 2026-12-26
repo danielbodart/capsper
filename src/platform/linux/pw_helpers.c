@@ -1848,6 +1848,28 @@ pw_build_capture_props(const char *target, int capture_sink)
     return props;
 }
 
+/* Change the node a capture stream records from, for one session or back.
+
+   `target` NULL removes target.object, so the stream follows the default
+   source again. `dont_fallback` sets node.dont-fallback, so the session
+   manager fails the stream rather than move it to the default source when
+   the target is missing. Not node.dont-reconnect: that would also stop the
+   stream moving back after the session.
+
+   The stream copies its properties into its node when it connects. So call
+   this while the stream is disconnected. Caller holds the stream's loop. */
+int
+pw_stream_set_capture_target(struct pw_stream *stream, const char *target,
+                             int dont_fallback)
+{
+    struct spa_dict_item items[] = {
+        SPA_DICT_ITEM_INIT(PW_KEY_TARGET_OBJECT, (target && target[0]) ? target : NULL),
+        SPA_DICT_ITEM_INIT("node.dont-fallback", dont_fallback ? "true" : NULL),
+    };
+    struct spa_dict dict = SPA_DICT_INIT_ARRAY(items);
+    return pw_stream_update_properties(stream, &dict);
+}
+
 /* ─── Source node volume ──────────────────────────────────────────────────────
 
    Setting the level on the microphone itself rather than on our own capture
@@ -3202,4 +3224,420 @@ pw_out_duck_release(struct pw_out_duck *d)
     pw_thread_loop_lock(d->thread_loop);
     out_duck_restore(d);
     pw_thread_loop_unlock(d->thread_loop);
+}
+
+/* ─── Bluetooth voice recognition ─────────────────────────────────────────────
+
+   A headset sends AT+BVRA=1 when you push its assistant or talk button. A
+   patched PipeWire answers OK and publishes the state as the read-only bool
+   "bluez5.voice-recognition" in the bluez5 device's Props param, inside the
+   SPA_PROP_params struct of key/value pairs. It clears when the headset sends
+   AT+BVRA=0, or when SCO closes and PipeWire sends "+BVRA: 0".
+
+   This watches every bluez5 device for that flag, and every
+   "bluez_input.<address>" node, which is the headset microphone to record.
+   It only reports. Capsper decides on its own thread when a session starts
+   and ends, and polls pw_bt_voice_active() after each byte on notify_fd.
+
+   The params are asked for again each time the device says they changed,
+   the same as the output duck: a subscription answers only once.
+
+   No reconnect: after a PipeWire restart every flag reads false, which ends
+   a live session, and the devices of the new server are not seen. */
+
+#define BT_VOICE_MAX_DEVICES 16
+#define BT_VOICE_MAX_INPUTS  16
+#define BT_VOICE_KEY "bluez5.voice-recognition"
+#define BT_VOICE_INPUT_PREFIX "bluez_input."
+#define BT_VOICE_CARD_PREFIX "bluez_card."
+
+struct pw_bt_voice;
+
+/* What capsper knows of one device's flag. A device's first Props answer is
+   its state at startup, not a press: a flag already on then (capsper started
+   in the 15-23 s a headset keeps it on) is STALE, and counts as a press only
+   after it goes off and on again. */
+enum {
+    BT_VOICE_FLAG_UNKNOWN = 0, /* no Props answer yet */
+    BT_VOICE_FLAG_OFF     = 1,
+    BT_VOICE_FLAG_ON      = 2, /* went on after the first answer: a press */
+    BT_VOICE_FLAG_STALE   = 3, /* on at the first answer */
+};
+
+/* The next flag state after a Props answer `r`, from pw_bt_voice_parse_props:
+   1 on, 0 off, -1 no flag in it. Pure, for the tests. */
+int
+pw_bt_voice_flag_step(int state, int r)
+{
+    if (r < 0) return state == BT_VOICE_FLAG_UNKNOWN ? BT_VOICE_FLAG_OFF : state;
+    if (r == 0) return BT_VOICE_FLAG_OFF;
+    if (state == BT_VOICE_FLAG_UNKNOWN || state == BT_VOICE_FLAG_STALE)
+        return BT_VOICE_FLAG_STALE;
+    return BT_VOICE_FLAG_ON;
+}
+
+struct bt_voice_device {
+    int              used;
+    uint32_t         id;
+    struct pw_proxy *proxy;
+    struct spa_hook  hook;
+    char             address[32];
+    int              voice;   /* a BT_VOICE_FLAG_* state */
+    struct pw_bt_voice *owner;
+};
+
+struct pw_bt_voice {
+    struct pw_thread_loop *thread_loop;
+    struct pw_context     *context;
+    struct pw_core        *core;
+    struct pw_registry    *registry;
+    struct spa_hook        registry_listener;
+    struct spa_hook        core_listener;
+
+    struct bt_voice_device devices[BT_VOICE_MAX_DEVICES];
+    struct { uint32_t id; char name[128]; } inputs[BT_VOICE_MAX_INPUTS];
+    uint32_t n_inputs;
+
+    int notify_fd;
+};
+
+/* Wake capsper's decision thread. The pipe is non-blocking, and a full pipe
+   already means "look again", so a failed write is fine. */
+static void
+bt_voice_notify(struct pw_bt_voice *v)
+{
+    if (v->notify_fd < 0) return;
+    char byte = 1;
+    ssize_t r = write(v->notify_fd, &byte, 1);
+    (void)r;
+}
+
+/* The flag in a device's Props param: 1 or 0, or -1 when the param is not
+   Props, has no params struct, or has no bool under the key. */
+int
+pw_bt_voice_parse_props(const struct spa_pod *param)
+{
+    if (!param || !spa_pod_is_object_type(param, SPA_TYPE_OBJECT_Props)) return -1;
+
+    struct spa_pod *params = NULL;
+    if (spa_pod_parse_object(param, SPA_TYPE_OBJECT_Props, NULL,
+            SPA_PROP_params, SPA_POD_OPT_Pod(&params)) < 0)
+        return -1;
+    if (!params || !spa_pod_is_struct(params)) return -1;
+
+    struct spa_pod_parser prs;
+    struct spa_pod_frame f;
+    spa_pod_parser_pod(&prs, params);
+    if (spa_pod_parser_push_struct(&prs, &f) < 0) return -1;
+
+    int result = -1;
+    for (;;) {
+        const char *key = NULL;
+        struct spa_pod *value = NULL;
+        if (spa_pod_parser_get_string(&prs, &key) < 0) break;
+        if (spa_pod_parser_get_pod(&prs, &value) < 0) break;
+        if (key && strcmp(key, BT_VOICE_KEY) == 0) {
+            bool b;
+            if (spa_pod_get_bool(value, &b) >= 0) result = b ? 1 : 0;
+        }
+    }
+    return result;
+}
+
+/* A Props param for the tests. `mode`: 0 = no voice key, 1 = the key with
+   the bool `value`, 2 = the key with an int, -1 = a Route object instead. */
+struct spa_pod *
+pw_bt_voice_test_props(uint8_t *buf, uint32_t size, int mode, int value)
+{
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, size);
+    struct spa_pod_frame f[2];
+
+    if (mode < 0)
+        return spa_pod_builder_add_object(&b,
+            SPA_TYPE_OBJECT_ParamRoute, SPA_PARAM_Route,
+            SPA_PARAM_ROUTE_index, SPA_POD_Int(0));
+
+    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    spa_pod_builder_prop(&b, SPA_PROP_params, 0);
+    spa_pod_builder_push_struct(&b, &f[1]);
+    spa_pod_builder_string(&b, "bluez5.disable-dummy-call");
+    spa_pod_builder_bool(&b, false);
+    if (mode == 1) {
+        spa_pod_builder_string(&b, BT_VOICE_KEY);
+        spa_pod_builder_bool(&b, value != 0);
+    } else if (mode == 2) {
+        spa_pod_builder_string(&b, BT_VOICE_KEY);
+        spa_pod_builder_int(&b, value);
+    }
+    spa_pod_builder_string(&b, "bluez5.hw-volume");
+    spa_pod_builder_int(&b, 3);
+    spa_pod_builder_pop(&b, &f[1]);
+    return spa_pod_builder_pop(&b, &f[0]);
+}
+
+static void
+on_bt_voice_device_param(void *data, int seq, uint32_t id, uint32_t index,
+                         uint32_t next, const struct spa_pod *param)
+{
+    struct bt_voice_device *dev = data;
+    (void)seq; (void)index; (void)next;
+    if (id != SPA_PARAM_Props) return;
+
+    int r = pw_bt_voice_parse_props(param);
+    int state = pw_bt_voice_flag_step(dev->voice, r);
+    if (state == dev->voice) return;
+    int first = dev->voice == BT_VOICE_FLAG_UNKNOWN;
+    dev->voice = state;
+    if (r >= 0 && !(first && r == 0))
+        fprintf(stderr, "[btvoice] %s voice recognition %s%s\n",
+                dev->address[0] ? dev->address : "(unknown)", r ? "on" : "off",
+                state == BT_VOICE_FLAG_STALE ? " (already on at startup; ignored until it goes off)" : "");
+    bt_voice_notify(dev->owner);
+}
+
+/* The address from the device props, or from its name when the props do not
+   carry it: bluez_card.2C_BE_EE_E2_50_02 is 2C:BE:EE:E2:50:02. */
+static void
+bt_voice_take_address(struct bt_voice_device *dev, const struct spa_dict *props)
+{
+    if (dev->address[0] || !props) return;
+
+    const char *addr = spa_dict_lookup(props, "api.bluez5.address");
+    if (addr && addr[0]) {
+        snprintf(dev->address, sizeof(dev->address), "%s", addr);
+        return;
+    }
+    const char *name = spa_dict_lookup(props, PW_KEY_DEVICE_NAME);
+    size_t plen = strlen(BT_VOICE_CARD_PREFIX);
+    if (!name || strncmp(name, BT_VOICE_CARD_PREFIX, plen) != 0 || !name[plen]) return;
+    snprintf(dev->address, sizeof(dev->address), "%s", name + plen);
+    for (char *c = dev->address; *c; c++)
+        if (*c == '_') *c = ':';
+}
+
+static void
+on_bt_voice_device_info(void *data, const struct pw_device_info *info)
+{
+    struct bt_voice_device *dev = data;
+    if (!info) return;
+    if (info->change_mask & PW_DEVICE_CHANGE_MASK_PROPS)
+        bt_voice_take_address(dev, info->props);
+    if (info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)
+        pw_device_enum_params((struct pw_device *)dev->proxy, 0, SPA_PARAM_Props,
+                              0, UINT32_MAX, NULL);
+}
+
+static const struct pw_device_events bt_voice_device_events = {
+    PW_VERSION_DEVICE_EVENTS,
+    .info = on_bt_voice_device_info,
+    .param = on_bt_voice_device_param,
+};
+
+static void
+bt_voice_release_device(struct bt_voice_device *dev)
+{
+    if (!dev->used) return;
+    if (dev->proxy) {
+        spa_hook_remove(&dev->hook);
+        pw_proxy_destroy(dev->proxy);
+    }
+    memset(dev, 0, sizeof(*dev));
+}
+
+static void
+on_bt_voice_global(void *data, uint32_t id, uint32_t permissions,
+                   const char *type, uint32_t version,
+                   const struct spa_dict *props)
+{
+    struct pw_bt_voice *v = data;
+    (void)permissions; (void)version;
+    if (!type || !props) return;
+
+    if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
+        const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+        if (!name || strncmp(name, BT_VOICE_INPUT_PREFIX, strlen(BT_VOICE_INPUT_PREFIX)) != 0)
+            return;
+        if (v->n_inputs >= BT_VOICE_MAX_INPUTS) return;
+        v->inputs[v->n_inputs].id = id;
+        snprintf(v->inputs[v->n_inputs].name, sizeof(v->inputs[0].name), "%s", name);
+        v->n_inputs++;
+        bt_voice_notify(v);
+        return;
+    }
+
+    if (strcmp(type, PW_TYPE_INTERFACE_Device) != 0) return;
+    const char *api = spa_dict_lookup(props, PW_KEY_DEVICE_API);
+    if (!api || strcmp(api, "bluez5") != 0) return;
+
+    struct bt_voice_device *dev = NULL;
+    for (uint32_t i = 0; i < BT_VOICE_MAX_DEVICES; i++) {
+        if (!v->devices[i].used) { dev = &v->devices[i]; break; }
+    }
+    if (!dev) return;
+
+    struct pw_proxy *proxy = pw_registry_bind(v->registry, id, PW_TYPE_INTERFACE_Device,
+                                              PW_VERSION_DEVICE, 0);
+    if (!proxy) return;
+    memset(dev, 0, sizeof(*dev));
+    dev->used = 1;
+    dev->id = id;
+    dev->proxy = proxy;
+    dev->owner = v;
+    bt_voice_take_address(dev, props);
+    pw_device_add_listener((struct pw_device *)proxy, &dev->hook,
+                           &bt_voice_device_events, dev);
+}
+
+static void
+on_bt_voice_global_remove(void *data, uint32_t id)
+{
+    struct pw_bt_voice *v = data;
+    for (uint32_t i = 0; i < BT_VOICE_MAX_DEVICES; i++) {
+        if (v->devices[i].used && v->devices[i].id == id) {
+            bt_voice_release_device(&v->devices[i]);
+            bt_voice_notify(v);
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < v->n_inputs; i++) {
+        if (v->inputs[i].id == id) {
+            v->inputs[i] = v->inputs[--v->n_inputs];
+            bt_voice_notify(v);
+            return;
+        }
+    }
+}
+
+static void
+on_bt_voice_core_error(void *data, uint32_t id, int seq, int res, const char *message)
+{
+    struct pw_bt_voice *v = data;
+    (void)seq;
+    /* Errors on other objects are a device going away between being
+       announced and being bound, which is ordinary. */
+    if (id != PW_ID_CORE) return;
+    /* The connection is gone, and no remove will arrive for what it showed.
+       Read every flag as false, so a live session ends. */
+    fprintf(stderr, "[btvoice] Lost the connection to PipeWire: %s (%s); "
+                    "the Bluetooth voice trigger stops until capsper restarts\n",
+            message ? message : "", spa_strerror(res));
+    for (uint32_t i = 0; i < BT_VOICE_MAX_DEVICES; i++)
+        v->devices[i].voice = BT_VOICE_FLAG_OFF;
+    v->n_inputs = 0;
+    bt_voice_notify(v);
+}
+
+struct pw_bt_voice *
+pw_bt_voice_create(int notify_fd)
+{
+    pw_init(NULL, NULL);
+
+    struct pw_bt_voice *v = calloc(1, sizeof(*v));
+    if (!v) return NULL;
+    v->notify_fd = notify_fd;
+
+    v->thread_loop = pw_thread_loop_new("capsper-btvoice", NULL);
+    if (!v->thread_loop) { free(v); return NULL; }
+
+    v->context = pw_context_new(pw_thread_loop_get_loop(v->thread_loop), NULL, 0);
+    if (!v->context) goto fail_loop;
+
+    /* Lock before connect, so no event fires before the listeners are set. */
+    pw_thread_loop_lock(v->thread_loop);
+    if (pw_thread_loop_start(v->thread_loop) < 0) goto fail_locked;
+
+    v->core = pw_context_connect(v->context, NULL, 0);
+    if (!v->core) goto fail_started;
+
+    v->registry = pw_core_get_registry(v->core, PW_VERSION_REGISTRY, 0);
+    if (!v->registry) {
+        pw_core_disconnect(v->core);
+        goto fail_started;
+    }
+
+    static const struct pw_core_events core_events = {
+        PW_VERSION_CORE_EVENTS,
+        .error = on_bt_voice_core_error,
+    };
+    spa_zero(v->core_listener);
+    pw_core_add_listener(v->core, &v->core_listener, &core_events, v);
+
+    static const struct pw_registry_events reg_events = {
+        PW_VERSION_REGISTRY_EVENTS,
+        .global = on_bt_voice_global,
+        .global_remove = on_bt_voice_global_remove,
+    };
+    spa_zero(v->registry_listener);
+    pw_registry_add_listener(v->registry, &v->registry_listener, &reg_events, v);
+
+    pw_thread_loop_unlock(v->thread_loop);
+    return v;
+
+fail_started:
+    pw_thread_loop_unlock(v->thread_loop);
+    pw_thread_loop_stop(v->thread_loop);
+    goto fail_context;
+fail_locked:
+    pw_thread_loop_unlock(v->thread_loop);
+fail_context:
+    pw_context_destroy(v->context);
+fail_loop:
+    pw_thread_loop_destroy(v->thread_loop);
+    free(v);
+    return NULL;
+}
+
+void
+pw_bt_voice_destroy(struct pw_bt_voice *v)
+{
+    if (!v) return;
+
+    pw_thread_loop_lock(v->thread_loop);
+    for (uint32_t i = 0; i < BT_VOICE_MAX_DEVICES; i++)
+        bt_voice_release_device(&v->devices[i]);
+    spa_hook_remove(&v->registry_listener);
+    pw_proxy_destroy((struct pw_proxy *)v->registry);
+    spa_hook_remove(&v->core_listener);
+    pw_core_disconnect(v->core);
+    pw_thread_loop_unlock(v->thread_loop);
+
+    pw_thread_loop_stop(v->thread_loop);
+    pw_context_destroy(v->context);
+    pw_thread_loop_destroy(v->thread_loop);
+    free(v);
+}
+
+/* The microphone node of a headset in a voice session: "bluez_input.<address>"
+   of a device whose flag is on, and only when that node exists. `prefer`, when
+   it names such a node, wins over the others, so a second headset does not
+   take over a session the first one owns. Writes the name to `out` and returns
+   1, or returns 0 when no headset qualifies. */
+int
+pw_bt_voice_active(struct pw_bt_voice *v, const char *prefer, char *out, uint32_t out_len)
+{
+    if (!v || !out || out_len == 0) return 0;
+
+    int found = 0;
+    pw_thread_loop_lock(v->thread_loop);
+    for (uint32_t i = 0; i < BT_VOICE_MAX_DEVICES; i++) {
+        const struct bt_voice_device *dev = &v->devices[i];
+        if (!dev->used || dev->voice != BT_VOICE_FLAG_ON || !dev->address[0]) continue;
+
+        char name[128];
+        snprintf(name, sizeof(name), BT_VOICE_INPUT_PREFIX "%s", dev->address);
+        int present = 0;
+        for (uint32_t j = 0; j < v->n_inputs; j++) {
+            if (strcmp(v->inputs[j].name, name) == 0) { present = 1; break; }
+        }
+        if (!present) continue;
+
+        int preferred = prefer && strcmp(prefer, name) == 0;
+        if (!found || preferred) {
+            snprintf(out, out_len, "%s", name);
+            found = 1;
+        }
+        if (preferred) break;
+    }
+    pw_thread_loop_unlock(v->thread_loop);
+    return found;
 }

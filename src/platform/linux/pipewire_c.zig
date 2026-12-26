@@ -199,3 +199,22 @@ pub extern fn pw_out_duck_create() ?*pw_out_duck;
 pub extern fn pw_out_duck_destroy(d: *pw_out_duck) void;
 pub extern fn pw_out_duck_hold(d: *pw_out_duck, factor: f32) c_int;
 pub extern fn pw_out_duck_release(d: *pw_out_duck) void;
+
+// Change the node a capture stream records from: `target` null follows the
+// default source, `dont_fallback` stops the session manager moving the stream
+// to the default when the target is missing. Call while disconnected.
+pub extern fn pw_stream_set_capture_target(
+    stream: *pw_stream,
+    target: ?[*:0]const u8,
+    dont_fallback: c_int,
+) c_int;
+
+// The Bluetooth voice-recognition flag of every bluez5 device, and the
+// headset microphone nodes. Writes a byte to `notify_fd` when either changes.
+pub const pw_bt_voice = opaque {};
+pub extern fn pw_bt_voice_create(notify_fd: c_int) ?*pw_bt_voice;
+pub extern fn pw_bt_voice_destroy(v: *pw_bt_voice) void;
+pub extern fn pw_bt_voice_active(v: *pw_bt_voice, prefer: ?[*:0]const u8, out: [*]u8, out_len: u32) c_int;
+pub extern fn pw_bt_voice_flag_step(state: c_int, r: c_int) c_int;
+pub extern fn pw_bt_voice_parse_props(param: ?*const anyopaque) c_int;
+pub extern fn pw_bt_voice_test_props(buf: [*]u8, size: u32, mode: c_int, value: c_int) ?*anyopaque;

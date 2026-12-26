@@ -108,6 +108,7 @@ pub fn build(b: *std.Build) void {
         "src/shared/tokenizer.zig",
         "src/shared/nemo_mel_state.zig",
         "src/shared/session.zig",
+        "src/shared/bt_voice_session.zig",
         "src/shared/config.zig",
         "src/shared/config_docs.zig",
         "src/shared/meeting.zig",
@@ -169,6 +170,23 @@ pub fn build(b: *std.Build) void {
             }),
         });
         test_step.dependOn(&b.addRunArtifact(lid_tests).step);
+
+        // The Props parse runs the real SPA walk in pw_helpers.c, so this
+        // target links PipeWire and builds the C file like the exe does.
+        const bt_voice_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/platform/linux/bt_voice.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        bt_voice_tests.linkLibC();
+        bt_voice_tests.linkSystemLibrary("libpipewire-0.3");
+        bt_voice_tests.root_module.addCSourceFile(.{
+            .file = b.path("src/platform/linux/pw_helpers.c"),
+            .flags = &.{},
+        });
+        test_step.dependOn(&b.addRunArtifact(bt_voice_tests).step);
     }
 
     // --- Property tests (minish-based, runs as executable) ---
@@ -193,6 +211,11 @@ pub fn build(b: *std.Build) void {
                     .target = target,
                     .optimize = optimize,
                 }) },
+                .{ .name = "bt_voice_session.zig", .module = b.createModule(.{
+                    .root_source_file = b.path("src/shared/bt_voice_session.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
                 .{ .name = "input.zig", .module = b.createModule(.{
                     .root_source_file = b.path("src/platform/macos/input.zig"),
                     .target = target,
@@ -204,6 +227,11 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "minish", .module = minish_dep.module("minish") },
                 .{ .name = "utils.zig", .module = b.createModule(.{
                     .root_source_file = b.path("src/shared/utils.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
+                .{ .name = "bt_voice_session.zig", .module = b.createModule(.{
+                    .root_source_file = b.path("src/shared/bt_voice_session.zig"),
                     .target = target,
                     .optimize = optimize,
                 }) },

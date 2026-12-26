@@ -220,6 +220,8 @@ only what you want to change.
         .type_delay_us = 12_000, // --type-delay
         .low_latency = false,    // --low-latency
         .duck_output = null,     // --duck-output; 0.4 turns the speakers down while held
+        .bluetooth_voice = false,          // --bluetooth-voice; the headset talk button starts dictation
+        .bluetooth_voice_silence_ms = 1500, // --bluetooth-voice-silence; silence that ends it
     },
 
     .tcp = .{

@@ -285,6 +285,20 @@ pub const AudioCapture = struct {
     /// the Linux AudioCapture (called from the shared low-latency init path).
     pub fn armTargetReconnect(_: *AudioCapture) void {}
 
+    /// Capture from a named node for one session. No-op on macOS: the
+    /// Bluetooth voice trigger is Linux only.
+    pub fn useSessionTarget(_: *AudioCapture, _: ?[:0]const u8, _: bool) void {}
+
+    /// Always false on macOS: there is no session target.
+    pub fn hasSessionTarget(_: *const AudioCapture) bool {
+        return false;
+    }
+
+    /// Always false on macOS: there is no session target to fail.
+    pub fn takeTargetFailed(_: *AudioCapture) bool {
+        return false;
+    }
+
     /// Set input gain. Prefers hardware gain via CoreAudio device volume
     /// (kAudioDevicePropertyVolumeScalar on input scope). Falls back to
     /// software gain in the capture callback if hardware is unavailable.

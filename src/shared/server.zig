@@ -9,6 +9,7 @@ const utils = @import("utils.zig");
 const recorder_mod = @import("recorder.zig");
 const Recorder = recorder_mod.Recorder;
 const session = @import("session.zig");
+const bt_voice_session = @import("bt_voice_session.zig");
 const webvtt = @import("webvtt.zig");
 const status = @import("status.zig");
 const Config = @import("config.zig").Config;
@@ -52,11 +53,65 @@ var capture_connect_done_ns = std.atomic.Value(i64).init(0);
 // audio stream is corked. -1 until runLocalCapture creates the pipe.
 var ptt_event_write_fd = std.atomic.Value(i32).init(-1);
 
+// Who holds the utterance: the key, a Bluetooth voice session, or both. They
+// share one utterance, so only the first press and the last release reach the
+// session loop.
+//
+// Lock order: live_lock, then the capture stream's thread loop. Never take
+// live_lock from a PipeWire callback, which already holds a thread loop.
+var live_lock: std.Thread.Mutex = .{};
+var holders: bt_voice_session.LiveHolders = .{};
+
+/// When the session loop last saw a chunk over `session.speech_db`,
+/// on the `monotonicNs` clock. The Bluetooth trigger ends a session on it.
+pub var last_speech_ns = std.atomic.Value(i64).init(0);
+
+/// CLOCK_MONOTONIC in nanoseconds. One clock for speech stamps and the
+/// Bluetooth trigger's deadlines.
+pub fn monotonicNs() i64 {
+    const ts = posix.clock_gettime(posix.CLOCK.MONOTONIC) catch return 0;
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
 fn nanoTimestampI64() i64 {
     return @intCast(std.time.nanoTimestamp());
 }
 
+/// The trigger key's press and release, and a no-trigger capsper's
+/// always-live start.
 pub fn setLive(live: bool) void {
+    setLiveFrom(.key, live, null);
+}
+
+/// Press or release for one holder. `target` names a node to capture from
+/// while this holder holds, in place of the configured source. A holder with
+/// a target that joins an utterance already live moves the capture to the
+/// target, and moves it back when it leaves first. So the headset records,
+/// and its call audio opens and closes as it must for it to clear its flag.
+pub fn setLiveFrom(src: bt_voice_session.LiveSource, live: bool, target: ?[:0]const u8) void {
+    live_lock.lock();
+    defer live_lock.unlock();
+    if (holders.set(src, live)) |changed| {
+        applyLive(changed, target);
+    } else if (capture_ptr.load(.monotonic)) |cap| {
+        // The utterance stays live, and the stream is connected in both
+        // modes while it is, so reconnect around the change.
+        if (live and target != null and !cap.hasSessionTarget()) {
+            cap.useSessionTarget(target.?, true);
+        } else if (!live and src == .bluetooth and cap.hasSessionTarget() and is_live.load(.monotonic)) {
+            cap.useSessionTarget(null, true);
+        }
+    }
+}
+
+/// True once after the session target's stream failed. The Bluetooth
+/// trigger polls it to end its session.
+pub fn sessionTargetFailed() bool {
+    const cap = capture_ptr.load(.monotonic) orelse return false;
+    return cap.takeTargetFailed();
+}
+
+fn applyLive(live: bool, target: ?[:0]const u8) void {
     if (live) ptt_press_ns.store(nanoTimestampI64(), .monotonic);
     is_live.store(live, .monotonic);
     // The same fact, somewhere the console can read it without importing the
@@ -71,8 +126,16 @@ pub fn setLive(live: bool) void {
     if (capture_ptr.load(.monotonic)) |cap| {
         // Low-latency keeps the stream continuously active; the SessionDriver
         // gates on `live` in software, so we must NOT toggle the stream here.
-        // Only non-low-latency mode connects/disconnects per press.
-        if (!stream_always_active.load(.monotonic)) {
+        // Only non-low-latency mode connects/disconnects per press. A session
+        // target is the exception: low-latency reconnects around it.
+        const always = stream_always_active.load(.monotonic);
+        if (live and target != null) {
+            cap.useSessionTarget(target.?, always);
+            if (!always) cap.setActive(true);
+        } else if (!live and cap.hasSessionTarget()) {
+            if (!always) cap.setActive(false);
+            cap.useSessionTarget(null, always);
+        } else if (!always) {
             cap.setActive(live);
         }
         if (live) capture_connect_done_ns.store(nanoTimestampI64(), .monotonic);
@@ -483,6 +546,12 @@ pub const Server = struct {
                 if (driver.live) {
                     capture_report.feed(ev.audio);
                     const rms = utils.channelRms(ev.audio, 1, 0);
+                    const db = utils.rmsToDb(rms);
+                    // Only the typing session: a TCP client's speech must
+                    // not keep a headset session open.
+                    if (type_cb != null and db > session.speech_db) {
+                        last_speech_ns.store(monotonicNs(), .monotonic);
+                    }
                     chunk = .{
                         .start_ms = webvtt.msFromBytes(chunk_start_bytes),
                         .end_ms = webvtt.msFromBytes(total_audio_bytes),
@@ -490,14 +559,17 @@ pub const Server = struct {
                     };
                     // One atomic store per chunk, on the same figure the log
                     // line below is computed from.
-                    status.dictation.reportLevel(@floatCast(utils.rmsToDb(rms)));
+                    status.dictation.reportLevel(@floatCast(db));
                     // Input-level telemetry: log only on a rolling-average
                     // audio↔silence transition (never per chunk).
-                    if (level_mon.update(utils.rmsToDb(rms))) |t| switch (t) {
+                    if (level_mon.update(db)) |t| switch (t) {
                         .audio => log.info("audio detected ({d:.0} dBFS)", .{level_mon.levelDb()}),
                         .silence => log.info("silence detected ({d:.0} dBFS)", .{level_mon.levelDb()}),
                     };
-                    if (self.cfg.audio.auto_gain) {
+                    // Not for a session target: MicLevel levels the
+                    // configured source, not the headset.
+                    const on_target = if (capture_ptr.load(.monotonic)) |cap| cap.hasSessionTarget() else false;
+                    if (self.cfg.audio.auto_gain and !on_target) {
                         if (level) |l| {
                             // A different microphone is a different problem, so
                             // the controller starts again from the configured

@@ -16,6 +16,11 @@ const std = @import("std");
 const posix = std.posix;
 const Recorder = @import("recorder.zig").Recorder;
 
+/// The level above which a chunk counts as speech, in dBFS. The input-level
+/// telemetry says "audio detected" above it, and the Bluetooth voice trigger
+/// keeps its session open while chunks reach it.
+pub const speech_db: f64 = -50.0;
+
 /// Input to the session driver. The *source* of these events is pluggable
 /// (see EventSource): TCP yields only `audio`/`eof`; local PTT capture also
 /// yields `press`/`release`/`timeout`; tests yield a scripted sequence.
@@ -71,7 +76,7 @@ pub const InputLevelMonitor = struct {
     const alpha: f64 = 0.3;
     const warmup_chunks: u8 = 3; // ~1.7s before the first evaluation
     const silence_enter_db: f64 = -60.0;
-    const audio_enter_db: f64 = -50.0;
+    const audio_enter_db: f64 = speech_db;
 
     pub const Transition = enum { audio, silence };
 

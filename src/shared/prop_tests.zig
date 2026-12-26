@@ -1,4 +1,4 @@
-// Property-based tests for utils.zig and input.zig using minish.
+// Property-based tests for utils.zig, input.zig and bt_voice_session.zig using minish.
 // These test invariants over random inputs to find edge cases
 // that hand-written unit tests might miss.
 
@@ -8,6 +8,7 @@ const minish = @import("minish");
 const mgen = minish.gen;
 const utils = @import("utils.zig");
 const input = @import("input.zig");
+const bt_voice_session = @import("bt_voice_session.zig");
 
 // Generator for "word-like" strings: lowercase letters and spaces.
 const word_text_gen = mgen.string(.{
@@ -392,6 +393,102 @@ fn prop_eventsForText_count(text: []const u8) !void {
 }
 
 // ============================================================================
+// Bluetooth voice session timing
+// ============================================================================
+
+const seed_gen = mgen.intRange(u64, 0, std.math.maxInt(u64));
+
+// VoiceTrigger over a random run of flag changes, clock steps (0-800 ms) and
+// speech. Checks it against the rules directly:
+// - start and end alternate, and the first is a start;
+// - a live session ends at once when the flag goes false;
+// - with the flag true, it ends on the first step at or after its deadline,
+//   and never before;
+// - no start without a false flag since the last end. It starts idle: the
+//   watcher hides a flag already true at startup, not the trigger.
+fn prop_voiceTrigger_rules(seed: u64) !void {
+    const ns_per_ms = std.time.ns_per_ms;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    const silence_ms = rand.intRangeAtMost(i64, 100, 8000);
+    var t = bt_voice_session.VoiceTrigger{ .silence_ns = silence_ms * ns_per_ms };
+
+    var now: i64 = rand.intRangeAtMost(i64, 0, 10_000) * ns_per_ms;
+    var last_speech: i64 = 0;
+    var live_since: ?i64 = null;
+    var saw_false = true;
+    var voice = rand.boolean();
+
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        if (rand.uintLessThan(u8, 10) == 0) voice = !voice;
+        now += rand.intRangeAtMost(i64, 0, 800) * ns_per_ms;
+        if (rand.uintLessThan(u8, 4) == 0) last_speech = now;
+
+        const d = t.step(voice, now, last_speech);
+        switch (d) {
+            .start => {
+                try std.testing.expect(live_since == null);
+                try std.testing.expect(voice);
+                try std.testing.expect(saw_false);
+                live_since = now;
+                saw_false = false;
+            },
+            .end => {
+                const started = live_since orelse return error.EndWithoutStart;
+                if (voice) {
+                    try std.testing.expect(now >= expectedDeadline(started, last_speech, t.silence_ns));
+                } else {
+                    saw_false = true;
+                }
+                live_since = null;
+            },
+            .none => {
+                if (live_since) |started| {
+                    try std.testing.expect(voice);
+                    try std.testing.expect(now < expectedDeadline(started, last_speech, t.silence_ns));
+                }
+                if (!voice) saw_false = true;
+            },
+        }
+    }
+}
+
+fn expectedDeadline(started: i64, last_speech: i64, silence_ns: i64) i64 {
+    if (last_speech > started) return last_speech + silence_ns;
+    return started + @max(bt_voice_session.first_speech_grace_ns, silence_ns);
+}
+
+// LiveHolders: the utterance is live exactly while some holder holds it, and
+// a change is reported only when that changes.
+fn prop_liveHolders_tracks_any(seed: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    var h = bt_voice_session.LiveHolders{};
+    var key = false;
+    var bt = false;
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        const before = key or bt;
+        const live = rand.boolean();
+        const r = if (rand.boolean()) blk: {
+            key = live;
+            break :blk h.set(.key, live);
+        } else blk: {
+            bt = live;
+            break :blk h.set(.bluetooth, live);
+        };
+        const after = key or bt;
+        if (before == after) {
+            try std.testing.expect(r == null);
+        } else {
+            try std.testing.expectEqual(@as(?bool, after), r);
+        }
+    }
+}
+
+// ============================================================================
 // Runner
 // ============================================================================
 
@@ -476,6 +573,12 @@ pub fn main() !void {
     try minish.check(allocator, pcm_byte_gen, prop_rmsToDb_monotonic, .{ .num_runs = runs });
     std.debug.print("prop: rmsToDb unity... ", .{});
     try minish.check(allocator, pcm_byte_gen, prop_rmsToDb_unity, .{ .num_runs = runs });
+
+    // Bluetooth voice session timing
+    std.debug.print("prop: VoiceTrigger follows its rules... ", .{});
+    try minish.check(allocator, seed_gen, prop_voiceTrigger_rules, .{ .num_runs = runs });
+    std.debug.print("prop: LiveHolders tracks any holder... ", .{});
+    try minish.check(allocator, seed_gen, prop_liveHolders_tracks_any, .{ .num_runs = runs });
 
     std.debug.print("\nAll property tests passed!\n", .{});
 }

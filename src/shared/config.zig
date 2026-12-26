@@ -118,6 +118,18 @@ pub const Trigger = struct {
     /// way it was, 0 mutes. Null leaves them alone. The slider moves while
     /// the key is down and comes back when it is released.
     duck_output: ?f32 = null,
+    /// Start dictation when you push the assistant or talk button on a
+    /// Bluetooth headset. Capsper records from the microphone of that headset
+    /// for that session only, and does not turn the speakers down. Needs `key`,
+    /// because capsper types the text with the same virtual keyboard. Needs a
+    /// PipeWire that reports `bluez5.voice-recognition`. Linux only.
+    bluetooth_voice: bool = false,
+    /// How long a Bluetooth voice session continues with no speech before it
+    /// ends, in milliseconds. The headset sends nothing when you release its
+    /// button, so silence ends the session. Before the first speech the wait
+    /// is at least 5 seconds, because the headset needs time to start to send audio.
+    /// The minimum is 1000: capsper measures speech in steps of about 0.6 seconds.
+    bluetooth_voice_silence_ms: u32 = 1500,
 };
 
 /// Recording the room you are sitting in, rather than a call.
@@ -560,6 +572,8 @@ pub const flags = [_]Flag{
     .{ .name = "--type-delay", .path = "trigger.type_delay_us", .arg = "MICROSECONDS" },
     .{ .name = "--low-latency", .path = "trigger.low_latency" },
     .{ .name = "--duck-output", .path = "trigger.duck_output", .arg = "FRACTION" },
+    .{ .name = "--bluetooth-voice", .path = "trigger.bluetooth_voice" },
+    .{ .name = "--bluetooth-voice-silence", .path = "trigger.bluetooth_voice_silence_ms", .arg = "MILLISECONDS" },
 
     .{ .name = "--port", .aliases = &.{"-p"}, .path = "tcp.port", .arg = "PORT" },
 
@@ -840,6 +854,8 @@ test "defaults match the documented schema" {
     try testing.expect(cfg.trigger.key == null);
     try testing.expectEqual(@as(u64, 12_000), cfg.trigger.type_delay_us);
     try testing.expect(cfg.trigger.duck_output == null);
+    try testing.expect(!cfg.trigger.bluetooth_voice);
+    try testing.expectEqual(@as(u32, 1500), cfg.trigger.bluetooth_voice_silence_ms);
     try testing.expect(cfg.tcp.port == null);
     try testing.expectEqual(AudioFormat.wav, cfg.debug_recording.audio_format);
     try testing.expectEqual(AudioFormat.opus, cfg.meeting.audio_format);
@@ -880,6 +896,14 @@ test "nested groups and enum literals parse" {
     try testing.expectEqual(TriggerKey.f13, cfg.trigger.key.?);
     try testing.expect(cfg.trigger.low_latency);
     try testing.expectEqual(@as(u16, 43007), cfg.tcp.port.?);
+}
+
+test "the Bluetooth voice trigger parses from a file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cfg = try parseIn(&arena, ".{ .trigger = .{ .bluetooth_voice = true, .bluetooth_voice_silence_ms = 2000 } }");
+    try testing.expect(cfg.trigger.bluetooth_voice);
+    try testing.expectEqual(@as(u32, 2000), cfg.trigger.bluetooth_voice_silence_ms);
 }
 
 test "strings parse and keep their sentinel" {
@@ -972,6 +996,9 @@ test "flags set every setting they name" {
         "--duck-output",
         "0.4",
         "--trigger-passthrough",
+        "--bluetooth-voice",
+        "--bluetooth-voice-silence",
+        "2500",
         "--verbose",
     }));
     try testing.expect(err == null);
@@ -991,6 +1018,8 @@ test "flags set every setting they name" {
     try testing.expect(cfg.trigger.low_latency);
     try testing.expectEqual(@as(f32, 0.4), cfg.trigger.duck_output.?);
     try testing.expect(cfg.trigger.passthrough);
+    try testing.expect(cfg.trigger.bluetooth_voice);
+    try testing.expectEqual(@as(u32, 2500), cfg.trigger.bluetooth_voice_silence_ms);
     try testing.expect(cfg.verbose);
 }
 

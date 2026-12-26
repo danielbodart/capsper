@@ -29,6 +29,13 @@ const StreamData = struct {
     /// Null once it has been applied, so the state callback does its work
     /// once rather than on every transition.
     pending_gain: ?f32 = null,
+
+    /// Set while a session target (see `useSessionTarget`) replaces the
+    /// configured target. A stream error then belongs to that session only.
+    session_target: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by a stream error while a session target is in use. Read and
+    /// cleared by `takeTargetFailed`.
+    target_failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
 pub const AudioCapture = struct {
@@ -40,6 +47,8 @@ pub const AudioCapture = struct {
     pipe_write_fd: posix.fd_t,
     monitor: ?*pw.pw_device_monitor,
     connected_to_target: bool,
+    /// The configured target, put back when a session target ends.
+    base_target: ?[:0]const u8 = null,
     /// When true, the hotplug monitor owns pipe_write_fd (it closes it on
     /// device removal), so deinit must not also close it.
     exit_on_lost_armed: bool = false,
@@ -190,6 +199,7 @@ pub const AudioCapture = struct {
             .pipe_write_fd = pipe_fds[1],
             .monitor = monitor,
             .connected_to_target = false,
+            .base_target = target,
         };
     }
 
@@ -201,7 +211,10 @@ pub const AudioCapture = struct {
         pw.pw_thread_loop_lock(self.thread_loop);
         defer pw.pw_thread_loop_unlock(self.thread_loop);
         if (active) {
-            if (self.monitor) |mon| {
+            // A session target is not the configured target: the monitor's
+            // view of that target says nothing about where this records.
+            const session = self.stream_data.session_target.load(.monotonic);
+            if (session) {} else if (self.monitor) |mon| {
                 const target_here = pw.pw_device_monitor_target_available(mon) != 0;
                 if (!self.connected_to_target and target_here) {
                     log.info("Target device now available, switching to it", .{});
@@ -210,7 +223,9 @@ pub const AudioCapture = struct {
             }
             self.stream_data.connect_requested_ns.store(@intCast(std.time.nanoTimestamp()), .monotonic);
             _ = pw.pw_connect_capture(self.stream, 16000, self.channel_position);
-            if (self.monitor != null) {
+            if (session) {
+                log.info("PipeWire capture connected (session target)", .{});
+            } else if (self.monitor != null) {
                 if (self.connected_to_target) {
                     log.info("PipeWire capture connected (target device)", .{});
                 } else {
@@ -225,6 +240,40 @@ pub const AudioCapture = struct {
                 log.warn("dropped {d} capture buffer(s) the consumer did not read in time", .{dropped});
             }
         }
+    }
+
+    /// Capture from `target` for one session, or go back to the configured
+    /// target when it is null. A session target does not fall back to the
+    /// default source: if it is missing, the stream fails, and
+    /// `takeTargetFailed` reports it.
+    ///
+    /// Stream properties go into the node when the stream connects. So call
+    /// this while the stream is disconnected, or set `reconnect` to
+    /// disconnect and connect again around the change (low-latency mode).
+    pub fn useSessionTarget(self: *AudioCapture, target: ?[:0]const u8, reconnect: bool) void {
+        pw.pw_thread_loop_lock(self.thread_loop);
+        defer pw.pw_thread_loop_unlock(self.thread_loop);
+        if (reconnect) _ = pw.pw_stream_disconnect(self.stream);
+        const t: ?[*:0]const u8 = if (target) |x| x.ptr else if (self.base_target) |b| b.ptr else null;
+        if (pw.pw_stream_set_capture_target(self.stream, t, @intFromBool(target != null)) < 0) {
+            log.warn("could not change the capture target", .{});
+        }
+        self.stream_data.session_target.store(target != null, .monotonic);
+        self.stream_data.target_failed.store(false, .monotonic);
+        if (reconnect) {
+            self.stream_data.connect_requested_ns.store(@intCast(std.time.nanoTimestamp()), .monotonic);
+            _ = pw.pw_connect_capture(self.stream, 16000, self.channel_position);
+        }
+    }
+
+    /// True while a session target replaces the configured target.
+    pub fn hasSessionTarget(self: *const AudioCapture) bool {
+        return self.stream_data.session_target.load(.monotonic);
+    }
+
+    /// True once after a stream error while a session target was in use.
+    pub fn takeTargetFailed(self: *AudioCapture) bool {
+        return self.stream_data.target_failed.swap(false, .monotonic);
     }
 
     /// Set software gain on the PipeWire capture stream (1.0 = unity, 4.0 = ~12 dB boost).
@@ -268,6 +317,9 @@ pub const AudioCapture = struct {
     fn reconnectToTarget(self: *AudioCapture) void {
         pw.pw_thread_loop_lock(self.thread_loop);
         defer pw.pw_thread_loop_unlock(self.thread_loop);
+        // A session target owns the stream until its session ends. Moving the
+        // stream now would take it off the headset mid-session.
+        if (self.stream_data.session_target.load(.monotonic)) return;
         log.info("Target device appeared — reconnecting capture to it", .{});
         _ = pw.pw_stream_disconnect(self.stream);
         _ = pw.pw_connect_capture(self.stream, 16000, self.channel_position);
@@ -351,6 +403,13 @@ fn onStateChanged(userdata: ?*anyopaque, _: pw.pw_stream_state, state: pw.pw_str
             log.warn("PipeWire stream error: {s}", .{e});
         } else {
             log.warn("PipeWire stream error (no details)", .{});
+        }
+        // A session target failed, for example because its node went away.
+        // That ends the session, not dictation: keep the pipe open, so the
+        // next press on the configured target still works.
+        if (data.session_target.load(.monotonic)) {
+            data.target_failed.store(true, .monotonic);
+            return;
         }
         // Close pipe write fd → server's ChunkedReader.read() returns EOF
         if (data.pipe_write_fd != -1) {
