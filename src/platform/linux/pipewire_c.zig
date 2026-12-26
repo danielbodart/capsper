@@ -201,12 +201,10 @@ pub extern fn pw_out_duck_hold(d: *pw_out_duck, factor: f32) c_int;
 pub extern fn pw_out_duck_release(d: *pw_out_duck) void;
 
 // Change the node a capture stream records from: `target` null follows the
-// default source, `dont_fallback` stops the session manager moving the stream
-// to the default when the target is missing. Call while disconnected.
+// default source. Call while disconnected.
 pub extern fn pw_stream_set_capture_target(
     stream: *pw_stream,
     target: ?[*:0]const u8,
-    dont_fallback: c_int,
 ) c_int;
 
 // The Bluetooth voice-recognition flag of every bluez5 device, and the

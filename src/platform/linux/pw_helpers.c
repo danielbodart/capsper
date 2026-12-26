@@ -1851,20 +1851,22 @@ pw_build_capture_props(const char *target, int capture_sink)
 /* Change the node a capture stream records from, for one session or back.
 
    `target` NULL removes target.object, so the stream follows the default
-   source again. `dont_fallback` sets node.dont-fallback, so the session
-   manager fails the stream rather than move it to the default source when
-   the target is missing. Not node.dont-reconnect: that would also stop the
-   stream moving back after the session.
+   source again.
+
+   No node.dont-fallback. WirePlumber 0.5.21 cannot find a Bluetooth
+   headset's bluez_input loopback by name while that loopback is also the
+   default source, and with dont-fallback it fails the stream with "defined
+   target not found"; without it, it falls back to the default, which is
+   that same headset. The caller starts a session only once the target node
+   exists, which is what dont-fallback guarded.
 
    The stream copies its properties into its node when it connects. So call
    this while the stream is disconnected. Caller holds the stream's loop. */
 int
-pw_stream_set_capture_target(struct pw_stream *stream, const char *target,
-                             int dont_fallback)
+pw_stream_set_capture_target(struct pw_stream *stream, const char *target)
 {
     struct spa_dict_item items[] = {
         SPA_DICT_ITEM_INIT(PW_KEY_TARGET_OBJECT, (target && target[0]) ? target : NULL),
-        SPA_DICT_ITEM_INIT("node.dont-fallback", dont_fallback ? "true" : NULL),
     };
     struct spa_dict dict = SPA_DICT_INIT_ARRAY(items);
     return pw_stream_update_properties(stream, &dict);

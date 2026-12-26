@@ -243,9 +243,8 @@ pub const AudioCapture = struct {
     }
 
     /// Capture from `target` for one session, or go back to the configured
-    /// target when it is null. A session target does not fall back to the
-    /// default source: if it is missing, the stream fails, and
-    /// `takeTargetFailed` reports it.
+    /// target when it is null. A stream error during a session is reported
+    /// by `takeTargetFailed`.
     ///
     /// Stream properties go into the node when the stream connects. So call
     /// this while the stream is disconnected, or set `reconnect` to
@@ -255,7 +254,7 @@ pub const AudioCapture = struct {
         defer pw.pw_thread_loop_unlock(self.thread_loop);
         if (reconnect) _ = pw.pw_stream_disconnect(self.stream);
         const t: ?[*:0]const u8 = if (target) |x| x.ptr else if (self.base_target) |b| b.ptr else null;
-        if (pw.pw_stream_set_capture_target(self.stream, t, @intFromBool(target != null)) < 0) {
+        if (pw.pw_stream_set_capture_target(self.stream, t) < 0) {
             log.warn("could not change the capture target", .{});
         }
         self.stream_data.session_target.store(target != null, .monotonic);
