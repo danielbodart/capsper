@@ -129,7 +129,7 @@ pub const Trigger = struct {
     /// button, so silence ends the session. Before the first speech the wait
     /// is at least 5 seconds, because the headset needs time to start to send audio.
     /// The minimum is 1000: capsper measures speech in steps of about 0.6 seconds.
-    bluetooth_voice_silence_ms: u32 = 1500,
+    bluetooth_voice_silence_ms: u32 = 3000,
 };
 
 /// Recording the room you are sitting in, rather than a call.
@@ -855,7 +855,7 @@ test "defaults match the documented schema" {
     try testing.expectEqual(@as(u64, 12_000), cfg.trigger.type_delay_us);
     try testing.expect(cfg.trigger.duck_output == null);
     try testing.expect(!cfg.trigger.bluetooth_voice);
-    try testing.expectEqual(@as(u32, 1500), cfg.trigger.bluetooth_voice_silence_ms);
+    try testing.expectEqual(@as(u32, 3000), cfg.trigger.bluetooth_voice_silence_ms);
     try testing.expect(cfg.tcp.port == null);
     try testing.expectEqual(AudioFormat.wav, cfg.debug_recording.audio_format);
     try testing.expectEqual(AudioFormat.opus, cfg.meeting.audio_format);
