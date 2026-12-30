@@ -217,6 +217,7 @@ only what you want to change.
     .trigger = .{
         .key = .capslock,        // --trigger; null disables push-to-talk
         .passthrough = false,    // --trigger-passthrough
+        .virtual_keyboards = false, // --virtual-keyboards; for a key remapper such as keyd
         .type_delay_us = 12_000, // --type-delay
         .low_latency = false,    // --low-latency
         .duck_output = null,     // --duck-output; 0.4 turns the speakers down while held
@@ -550,6 +551,8 @@ mise run dist-check
 **Cannot open /dev/input** — ensure your user is in the `input` group (`groups` to check, `sudo usermod -aG input $USER` then log out/in).
 
 **Text not being typed** — ensure `/dev/uinput` is accessible. The udev rule should be set up by `./install.sh`, or manually: `echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d/99-uinput.rules && sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput`.
+
+**The trigger does nothing with a key remapper** — capsper skips keyboards that programs make. A remapper such as `keyd` makes one, so set `trigger.virtual_keyboards` (`--virtual-keyboards`).
 
 **Audio capture fails** — ensure PipeWire is running (`pw-cli info`). Run `capsper --audio-detect` to list available sources, select your device, and detect the correct channel.
 

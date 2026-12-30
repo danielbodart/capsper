@@ -374,6 +374,7 @@ pub fn main() !void {
             input_handler = InputHandler.init(.{
                 .trigger_key = tkey,
                 .trigger_passthrough = cfg.trigger.passthrough,
+                .virtual_keyboards = cfg.trigger.virtual_keyboards,
                 .type_delay_us = cfg.trigger.type_delay_us,
                 .live_fn = if (duck != null) &liveWithDuck else &server_mod.setLive,
                 .room = &room_runner.wanted,

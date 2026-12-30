@@ -55,6 +55,7 @@ const UinputSetup = extern struct {
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
+const EV_REL: u16 = 0x02;
 const EV_REP: u16 = 0x14;
 const EV_LED: u16 = 0x11;
 
@@ -62,6 +63,7 @@ const BUS_VIRTUAL: u16 = 0x06;
 const VIRTUAL_VENDOR: u16 = 0x0FAC;
 
 const KEY_MAX: u32 = 0x2ff;
+const REL_MAX: u32 = 0x0f;
 
 // ──── ioctl numbers (computed at comptime) ────
 
@@ -87,6 +89,7 @@ fn EVIOCGNAME(len: u32) u32 {
 
 const UI_SET_EVBIT = _ioc(IOC_WRITE, 'U', 100, @sizeOf(c_int));
 const UI_SET_KEYBIT = _ioc(IOC_WRITE, 'U', 101, @sizeOf(c_int));
+const UI_SET_RELBIT = _ioc(IOC_WRITE, 'U', 102, @sizeOf(c_int));
 const UI_SET_LEDBIT = _ioc(IOC_WRITE, 'U', 104, @sizeOf(c_int));
 const UI_DEV_SETUP = _ioc(IOC_WRITE, 'U', 3, @sizeOf(UinputSetup));
 const UI_DEV_CREATE = _ioc(IOC_NONE, 'U', 1, 0);
@@ -421,6 +424,30 @@ pub fn isKeyboardBitmask(keymask: []const u8) bool {
     return true;
 }
 
+/// Whether a sysfs link of a device node is one of a device that a program made
+/// with uinput. The kernel gives such a device no parent, so it is here
+/// whatever bus the program says it is on. A Bluetooth keyboard is virtual too,
+/// but under `virtual/misc/uhid`, and is a real keyboard.
+pub fn isVirtualLink(link: []const u8) bool {
+    return std.mem.indexOf(u8, link, "/devices/virtual/input/") != null;
+}
+
+fn isVirtual(fd: posix.fd_t) bool {
+    const stat = posix.fstat(fd) catch return false;
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/sys/dev/char/{d}:{d}", .{ major(stat.rdev), minor(stat.rdev) }) catch return false;
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return isVirtualLink(posix.readlink(path, &link_buf) catch return false);
+}
+
+fn major(dev: u64) u64 {
+    return (dev >> 8 & 0xfff) | (dev >> 32 & ~@as(u64, 0xfff));
+}
+
+fn minor(dev: u64) u64 {
+    return (dev & 0xff) | (dev >> 12 & ~@as(u64, 0xff) & 0xffffffff);
+}
+
 // ──── Grabbed device tracking ────
 
 const MAX_DEVICES = 32;
@@ -474,6 +501,7 @@ pub const InputHandler = struct {
     inotify_fd: posix.fd_t = -1,
     trigger_key: u16,
     trigger_passthrough: bool,
+    virtual_keyboards: bool = false,
     type_delay_us: u64,
     live_fn: *const fn (bool) void,
     /// Whether the room is latched on: turned over by `eventLoop` on a
@@ -497,6 +525,8 @@ pub const InputHandler = struct {
     pub const Config = struct {
         trigger_key: u16 = ev.KEY_CAPSLOCK,
         trigger_passthrough: bool = false,
+        /// Also grab the keyboards that other programs make with uinput.
+        virtual_keyboards: bool = false,
         type_delay_us: u64 = 12_000, // 12ms between keystrokes
         live_fn: *const fn (bool) void,
         /// The room latch, shared with whatever records the room. Null where
@@ -508,6 +538,7 @@ pub const InputHandler = struct {
         var self = InputHandler{
             .trigger_key = config.trigger_key,
             .trigger_passthrough = config.trigger_passthrough,
+            .virtual_keyboards = config.virtual_keyboards,
             .type_delay_us = config.type_delay_us,
             .live_fn = config.live_fn,
             .room = config.room orelse &no_room,
@@ -841,7 +872,7 @@ pub const InputHandler = struct {
             if (d != null) count += 1;
         }
         if (count == 0) {
-            log.err("no keyboards found — check /dev/input/ permissions", .{});
+            log.err("no keyboards found — check /dev/input/ permissions, and set trigger.virtual_keyboards if a key remapper makes your keyboard", .{});
             return error.NoKeyboards;
         }
         log.info("grabbed {d} keyboard(s)", .{count});
@@ -864,6 +895,11 @@ pub const InputHandler = struct {
 
         // Check keyboard capability (must have letter keys)
         if (!isKeyboard(fd)) return error.NotKeyboard;
+
+        // A program that makes its own keyboard types on it, and nobody holds
+        // the trigger on it. The exception is a key remapper such as keyd: it
+        // grabs the real keyboard, so its virtual one is all there is to read.
+        if (!self.virtual_keyboards and isVirtual(fd)) return error.VirtualDevice;
 
         // Get device name
         var name: [64]u8 = std.mem.zeroes([64]u8);
@@ -1097,12 +1133,21 @@ fn createUinput() !posix.fd_t {
     // produces and a held shortcut fires twice as often.
     try doIoctl(fd, UI_SET_EVBIT, EV_SYN);
     try doIoctl(fd, UI_SET_EVBIT, EV_KEY);
+    try doIoctl(fd, UI_SET_EVBIT, EV_REL);
     try doIoctl(fd, UI_SET_EVBIT, EV_LED);
 
     // Register all key codes
     var keycode: u32 = 0;
     while (keycode <= KEY_MAX) : (keycode += 1) {
         try doIoctl(fd, UI_SET_KEYBIT, keycode);
+    }
+
+    // Register the axes of a mouse. A keyboard with a trackpad can be one
+    // device, and its grab takes the pointer too. The kernel drops an event
+    // of an axis that is not registered here.
+    var axis: u32 = 0;
+    while (axis <= REL_MAX) : (axis += 1) {
+        try doIoctl(fd, UI_SET_RELBIT, axis);
     }
 
     // Register LED bits
@@ -1568,6 +1613,21 @@ test "isKeyboardBitmask: short mask fails gracefully" {
     try std.testing.expect(!isKeyboardBitmask(&mask));
 }
 
+test "isVirtualLink: only a device that a program made" {
+    try std.testing.expect(isVirtualLink("../../devices/virtual/input/input47/event29"));
+    try std.testing.expect(!isVirtualLink("../../devices/pci0000:00/0000:00:14.0/usb1/1-10/1-10:1.1/0003:31E3:1402.0019/input/input39/event4"));
+    // A Bluetooth keyboard, which bluetoothd makes with uhid.
+    try std.testing.expect(!isVirtualLink("../../devices/virtual/misc/uhid/0005:046D:B342.0005/input/input51/event30"));
+}
+
+test "major and minor: a device number of an input node" {
+    try std.testing.expectEqual(@as(u64, 13), major(0xd5d));
+    try std.testing.expectEqual(@as(u64, 93), minor(0xd5d));
+    // Past 255 the minor number goes in two parts.
+    try std.testing.expectEqual(@as(u64, 13), major(0x100d01));
+    try std.testing.expectEqual(@as(u64, 257), minor(0x100d01));
+}
+
 // ──── ioctl constant verification ────
 // Computed values verified against linux/input.h and linux/uinput.h kernel headers.
 
@@ -1638,6 +1698,10 @@ test "ioctl constants: UI_SET_EVBIT" {
 
 test "ioctl constants: UI_SET_KEYBIT" {
     try std.testing.expectEqual(@as(u32, 0x40045565), UI_SET_KEYBIT);
+}
+
+test "ioctl constants: UI_SET_RELBIT" {
+    try std.testing.expectEqual(@as(u32, 0x40045566), UI_SET_RELBIT);
 }
 
 test "ioctl constants: UI_SET_LEDBIT" {

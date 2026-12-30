@@ -48,6 +48,9 @@ pub const InputHandler = struct {
     pub const Config = struct {
         trigger_key: u16 = 57, // kVK_CapsLock
         trigger_passthrough: bool = false,
+        /// Accepted so the two platforms take the same config, and ignored:
+        /// an event tap sees every keyboard, and grabs none.
+        virtual_keyboards: bool = false,
         type_delay_us: u64 = 12_000,
         live_fn: *const fn (bool) void,
         /// Accepted so the two platforms take the same config, and ignored:

@@ -104,6 +104,10 @@ pub const Trigger = struct {
     /// Let the trigger key reach the focused window as well as capsper, so
     /// holding it still does whatever it normally does.
     passthrough: bool = false,
+    /// Also read the keyboards that other programs make, on Linux. Turn it on
+    /// for a key remapper such as keyd, which takes the real keyboard and
+    /// types on its own.
+    virtual_keyboards: bool = false,
     /// How long to wait between the keystrokes capsper types, which is what
     /// keeps a window that drops fast input from losing characters.
     /// Named for its unit, because a bare number in a file has no usage text
@@ -569,6 +573,7 @@ pub const flags = [_]Flag{
 
     .{ .name = "--trigger", .path = "trigger.key", .arg = "KEY" },
     .{ .name = "--trigger-passthrough", .path = "trigger.passthrough" },
+    .{ .name = "--virtual-keyboards", .path = "trigger.virtual_keyboards" },
     .{ .name = "--type-delay", .path = "trigger.type_delay_us", .arg = "MICROSECONDS" },
     .{ .name = "--low-latency", .path = "trigger.low_latency" },
     .{ .name = "--duck-output", .path = "trigger.duck_output", .arg = "FRACTION" },
@@ -999,6 +1004,7 @@ test "flags set every setting they name" {
         "--bluetooth-voice",
         "--bluetooth-voice-silence",
         "2500",
+        "--virtual-keyboards",
         "--verbose",
     }));
     try testing.expect(err == null);
@@ -1020,6 +1026,7 @@ test "flags set every setting they name" {
     try testing.expect(cfg.trigger.passthrough);
     try testing.expect(cfg.trigger.bluetooth_voice);
     try testing.expectEqual(@as(u32, 2500), cfg.trigger.bluetooth_voice_silence_ms);
+    try testing.expect(cfg.trigger.virtual_keyboards);
     try testing.expect(cfg.verbose);
 }
 
