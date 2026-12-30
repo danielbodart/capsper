@@ -89,6 +89,9 @@ pub const NemotronPipeline = struct {
     chunk_rms: f32 = 0,
     speech_rms_ema: f32 = 0,
     stall_chunks: usize = 0,
+    // Where emitted_text stood at the last prednet reset, until the first word
+    // after it has had its reset capital undone (utils.decapitalizeAfterReset).
+    recase_from: ?usize = null,
 
     // Accumulated text this segment
     emitted_text: std.ArrayListUnmanaged(u8) = .{},
@@ -183,6 +186,7 @@ pub const NemotronPipeline = struct {
                 @memset(self.dec_state2, 0);
                 self.last_token = tokenizer.BLANK_ID;
                 self.stall_chunks = 0;
+                self.recase_from = self.emitted_text.items.len;
             }
         } else {
             self.stall_chunks = 0;
@@ -235,6 +239,7 @@ pub const NemotronPipeline = struct {
         self.chunk_rms = 0;
         self.speech_rms_ema = 0;
         self.stall_chunks = 0;
+        self.recase_from = null;
         self.emitted_text.clearRetainingCapacity();
         self.emit_cursor = 0;
     }
@@ -514,6 +519,7 @@ pub const NemotronPipeline = struct {
                     @memset(self.dec_state1, 0);
                     @memset(self.dec_state2, 0);
                     self.last_token = tokenizer.BLANK_ID;
+                    self.recase_from = self.emitted_text.items.len;
                     break;
                 }
 
@@ -524,6 +530,9 @@ pub const NemotronPipeline = struct {
 
                 // Detokenize and append
                 try tokenizer.detokenize(self.config.token_map, best, &self.emitted_text, self.allocator);
+                if (self.recase_from) |from| {
+                    if (utils.decapitalizeAfterReset(self.emitted_text.items, from) == .done) self.recase_from = null;
+                }
 
                 // Update decoder states
                 var ns1_raw: ?*f32 = null;

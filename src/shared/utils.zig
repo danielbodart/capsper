@@ -225,6 +225,44 @@ pub fn sliderToGain(fraction: f32) f32 {
     return f * f * f;
 }
 
+pub const Recase = enum { pending, done };
+
+/// Undo the capital a decoder reset puts on the next word.
+///
+/// A reset sets the last token to BLANK, which is what the prednet sees at
+/// the start of an utterance. So the model capitalises the next word as if
+/// it starts a sentence: "the Nvidia um Model um". `start` is the length of
+/// `text` at the reset. The first letter after it goes to lower case unless
+/// the reset was at the start of the text or after `.`, `?` or `!`, or the
+/// word is "I", "I'm" and so on, or an acronym.
+///
+/// Returns `.pending` while no letter has arrived after `start` yet, so the
+/// caller asks again after the next token. A proper noun after a reset loses
+/// its capital: the model's case there is not reliable, either way.
+pub fn decapitalizeAfterReset(text: []u8, start: usize) Recase {
+    var i = start;
+    while (i < text.len and text[i] == ' ') i += 1;
+    if (i == text.len) return .pending;
+
+    const c = text[i];
+    if (!std.ascii.isUpper(c)) return .done;
+
+    var j = @min(start, text.len);
+    while (j > 0 and text[j - 1] == ' ') j -= 1;
+    if (j == 0) return .done;
+    switch (text[j - 1]) {
+        '.', '?', '!' => return .done,
+        else => {},
+    }
+
+    const next: ?u8 = if (i + 1 < text.len) text[i + 1] else null;
+    if (c == 'I' and (next == null or !std.ascii.isLower(next.?))) return .done;
+    if (next != null and std.ascii.isUpper(next.?)) return .done;
+
+    text[i] = std.ascii.toLower(c);
+    return .done;
+}
+
 test "textPreview: short text unchanged" {
     try std.testing.expectEqualStrings("hello", textPreview("hello"));
 }
@@ -582,4 +620,76 @@ test "sliderToGain: cubes the slider fraction" {
 test "sliderToGain: never turns anything up" {
     try std.testing.expectEqual(@as(f32, 1), sliderToGain(3));
     try std.testing.expectEqual(@as(f32, 0), sliderToGain(-1));
+}
+
+fn recased(before: []const u8, after: []const u8) ![]u8 {
+    const buf = try std.testing.allocator.alloc(u8, before.len + after.len);
+    @memcpy(buf[0..before.len], before);
+    @memcpy(buf[before.len..], after);
+    return buf;
+}
+
+test "decapitalizeAfterReset: lowers a capital in mid-sentence" {
+    const t = try recased(" the Nvidia um", " Model um");
+    defer std.testing.allocator.free(t);
+    try std.testing.expectEqual(Recase.done, decapitalizeAfterReset(t, 14));
+    try std.testing.expectEqualStrings(" the Nvidia um model um", t);
+}
+
+test "decapitalizeAfterReset: keeps a capital after a sentence end" {
+    inline for (.{ ".", "?", "!" }) |end| {
+        const t = try recased(" it works" ++ end, " So then");
+        defer std.testing.allocator.free(t);
+        _ = decapitalizeAfterReset(t, 10);
+        try std.testing.expectEqualStrings(" it works" ++ end ++ " So then", t);
+    }
+}
+
+test "decapitalizeAfterReset: keeps a capital at the start of the text" {
+    const t = try recased("", " Okay so");
+    defer std.testing.allocator.free(t);
+    try std.testing.expectEqual(Recase.done, decapitalizeAfterReset(t, 0));
+    try std.testing.expectEqualStrings(" Okay so", t);
+}
+
+test "decapitalizeAfterReset: keeps I and I'm, lowers It" {
+    const a = try recased(" and", " I think");
+    defer std.testing.allocator.free(a);
+    _ = decapitalizeAfterReset(a, 4);
+    try std.testing.expectEqualStrings(" and I think", a);
+
+    const b = try recased(" and", " I'm sure");
+    defer std.testing.allocator.free(b);
+    _ = decapitalizeAfterReset(b, 4);
+    try std.testing.expectEqualStrings(" and I'm sure", b);
+
+    const c = try recased(" and", " It works");
+    defer std.testing.allocator.free(c);
+    _ = decapitalizeAfterReset(c, 4);
+    try std.testing.expectEqualStrings(" and it works", c);
+}
+
+test "decapitalizeAfterReset: keeps an acronym" {
+    const t = try recased(" plug in the", " USB stick");
+    defer std.testing.allocator.free(t);
+    _ = decapitalizeAfterReset(t, 12);
+    try std.testing.expectEqualStrings(" plug in the USB stick", t);
+}
+
+test "decapitalizeAfterReset: pending until a letter arrives" {
+    const t = try recased(" so", " ");
+    defer std.testing.allocator.free(t);
+    try std.testing.expectEqual(Recase.pending, decapitalizeAfterReset(t, 3));
+}
+
+test "decapitalizeAfterReset: done with no change for a lower-case word or punctuation" {
+    const a = try recased(" so", " then");
+    defer std.testing.allocator.free(a);
+    try std.testing.expectEqual(Recase.done, decapitalizeAfterReset(a, 3));
+    try std.testing.expectEqualStrings(" so then", a);
+
+    const b = try recased(" so", ",");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqual(Recase.done, decapitalizeAfterReset(b, 3));
+    try std.testing.expectEqualStrings(" so,", b);
 }
